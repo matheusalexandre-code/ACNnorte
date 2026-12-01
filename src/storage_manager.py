@@ -297,6 +297,7 @@ def add_visit(
     sst_checklist: dict = None,
     sst_observations: dict = None,
     technical_observations: dict = None,
+    caderno_avaliacao: dict = None,
 ):
     clients = load_clients()
     if client_id not in clients:
@@ -309,6 +310,9 @@ def add_visit(
     start = str(date_start or date or "").strip()
     end = str(date_end or start or "").strip()
     clean_horario = str(horario or "").strip()
+    caderno = _default_caderno_avaliacao()
+    if isinstance(caderno_avaliacao, dict):
+        caderno.update(caderno_avaliacao)
 
     visit = {
         "id": visit_id,
@@ -344,7 +348,7 @@ def add_visit(
         "forms": {},
         "observations": "",
         "conclusions": "",
-        "caderno_avaliacao": _default_caderno_avaliacao(),
+        "caderno_avaliacao": caderno,
         "weather": {
             # Temperatura externa (clima) capturada pela localização.
             "temperature_c": None,
@@ -394,6 +398,8 @@ def update_visit(
     horario: str = None,
     caderno_avaliacao: dict = None,
     sst_observations: dict = None,
+    sst_checklist: dict = None,
+    technical_observations: dict = None,
 ):
     visits = load_visits()
     if visit_id not in visits:
@@ -452,6 +458,31 @@ def update_visit(
             for topic_key, value in sst_observations.items():
                 current_obs[str(topic_key)] = "" if value is None else str(value)
         visits[visit_id]["sst_observations"] = current_obs
+
+    # Respostas do checklist SST (Conforme/Não conforme/Não aplicável). A
+    # mesclagem mantém as respostas existentes e permite atualizar uma ou mais.
+    if sst_checklist is not None:
+        current_answers = visits[visit_id].get("sst_checklist")
+        if not isinstance(current_answers, dict):
+            current_answers = {}
+        if isinstance(sst_checklist, dict):
+            for item_key, value in sst_checklist.items():
+                current_answers[str(item_key)] = (
+                    "" if value is None else str(value)
+                )
+        visits[visit_id]["sst_checklist"] = current_answers
+
+    # Observações técnicas (6 campos preservados da antiga Nova Visita).
+    if technical_observations is not None:
+        current_technical = visits[visit_id].get("technical_observations")
+        if not isinstance(current_technical, dict):
+            current_technical = {}
+        if isinstance(technical_observations, dict):
+            for field_key, value in technical_observations.items():
+                current_technical[str(field_key)] = (
+                    "" if value is None else str(value)
+                )
+        visits[visit_id]["technical_observations"] = current_technical
 
     visits[visit_id]["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     visits[visit_id] = _try_xano_sync_visit(visits[visit_id], visits)

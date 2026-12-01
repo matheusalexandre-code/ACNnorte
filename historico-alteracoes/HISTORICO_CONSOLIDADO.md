@@ -25,6 +25,7 @@ Este documento consolida integralmente todas as alterações, especificações e
 - [Marco 14: Assinaturas Digitais Obrigatórias (CHANGE 04)](#marco-14-assinaturas-digitais-obrigatórias-change-04)
 - [Atualização 2026-11-14: Captura de Fotografia (upload + câmera frontal/traseira)](#atualização-2026-11-14-captura-de-fotografia-upload--câmera-frontaltraseira)
 - [Atualização 2026-11-14: Menu lateral recolhível e reabrível](#atualização-2026-11-14-menu-lateral-recolhível-e-reabrível)
+- [Atualização 2026-11-30: Iniciar visita e abrir caderno](#atualização-2026-11-30-iniciar-visita-e-abrir-caderno)
 
 ---
 
@@ -385,3 +386,44 @@ A plataforma conta com **37 testes automatizados** aprovados com **100% de suces
   * `docs/acnnorte/06-melhorias-experiencia.md` — seção “Menu lateral: abrir e fechar”.
 * **Testes**:
   * `python -m pytest -q` -> 124 passed.
+
+---
+
+## Atualização 2026-11-30: Iniciar visita e abrir caderno
+
+* **Data**: 2026-11-30.
+* **Objetivo**:
+  * Tornar a criação de visitas mais rápida, criando o registro e abrindo
+    diretamente o Caderno de Avaliação, sem exigir o preenchimento do
+    formulário longo da antiga Nova Visita.
+* **Solução**:
+  * A tela **➕ Iniciar Visita** ficou enxuta: empresa cliente,
+    técnico/avaliador, data, hora de início e funcionário avaliado opcional.
+  * O botão **▶️ Iniciar visita e abrir caderno** cria a visita com
+    `add_visit`, pré-preenche o caderno (empresa, avaliador, data, hora e
+    funcionário) e navega para a etapa **Caderno** da visita.
+  * O Painel Inicial ganhou o atalho **▶️ Iniciar nova visita**.
+  * O checklist SST, as 6 observações técnicas, os equipamentos, as
+    fotografias e as assinaturas permanecem dentro da visita como etapas
+    opcionais, com salvamento automático.
+  * A finalização passou a exigir apenas os dados essenciais do caderno
+    (empresa avaliada, agente químico, data de amostragem e funcionário) e as
+    assinaturas. Campos pendentes são listados em uma única mensagem em
+    português; checklist técnico e equipamentos não bloqueiam mais.
+  * Visitas antigas continuam abrindo, editando, finalizando e exportando,
+    pois o caderno continua em `visit["caderno_avaliacao"]` e os novos campos
+    são opcionais.
+* **Arquivos alterados**:
+  * `src/views/visits_view.py` — Nova Visita enxuta, abertura direta no
+    caderno, checklist/observações editáveis e validação de finalização.
+  * `src/storage_manager.py` — suporte a `caderno_avaliacao` em `add_visit` e
+    a `sst_checklist`/`technical_observations` em `update_visit`.
+  * `src/views/dashboard_main.py` — atalho **▶️ Iniciar nova visita**.
+  * `tests/test_new_visit_flow.py` (novo) — fluxo de início, histórico,
+    finalização sem checklist/equipamentos, visita antiga e PDF/Excel.
+  * `tests/test_sst_observations.py` — testes do formulário antigo ajustados
+    para o novo fluxo (criação enxuta + observações dentro da visita).
+  * `docs/acnnorte/06-melhorias-experiencia.md` — seção
+    “Iniciar visita e abrir caderno”.
+* **Testes**:
+  * `python -m pytest -q` -> 216 passed.

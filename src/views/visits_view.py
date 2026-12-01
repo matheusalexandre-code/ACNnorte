@@ -1,5 +1,4 @@
 import base64
-import html
 import os
 from datetime import date, datetime, time
 from functools import partial
@@ -20,7 +19,6 @@ from src.checklist_sst import (
 )
 from src.equipment_catalog import equipment_grouped, equipment_label
 from src.features.visit_enhancements.integration import (
-    finalize_visit_guard,
     render_visit_enhancements_panel,
 )
 from src.form_template import (
@@ -48,6 +46,7 @@ from src.storage_manager import (
     get_visit_measurements,
     load_clients,
     load_visits,
+    missing_signatures,
     remove_worker_photo,
     save_visit_equipment,
     save_visit_signature,
@@ -98,6 +97,29 @@ FILL_STEP_TITLES = {
     FILL_STEP_EQUIPAMENTOS: "Equipamentos utilizados",
     FILL_STEP_CADERNO: "Caderno de Avaliação",
 }
+FILL_STEP_BUTTON_LABELS = {
+    FILL_STEP_IDENTIFICACAO: "1️⃣ Identificação",
+    FILL_STEP_EQUIPAMENTOS: "2️⃣ Equipamentos",
+    FILL_STEP_CADERNO: "3️⃣ Caderno",
+}
+
+# Campos técnicos preservados da antiga tela "Nova Visita".
+TECHNICAL_OBSERVATION_FIELDS = (
+    ("general", "Observações gerais"),
+    ("risks", "Riscos identificados"),
+    ("non_conformities", "Não conformidades"),
+    ("recommendations", "Recomendações"),
+    ("actions", "Ações necessárias"),
+    ("deadline", "Prazo recomendado para adequação"),
+)
+
+# Campos essenciais para finalizar a visita pelo caderno.
+CADERNO_REQUIRED_FIELDS = (
+    ("empresa_avaliada", "Empresa avaliada"),
+    ("agente_quimico", "Agente químico"),
+    ("data_amostragem", "Data de amostragem"),
+    ("funcionario", "Funcionário"),
+)
 
 
 # ---------------------------------------------------------------------------
@@ -133,6 +155,27 @@ def _signature_key(visit_id: str, role: str, suffix: str) -> str:
 
 def _caderno_key(visit_id: str, field: str) -> str:
     return f"caderno_{visit_id}_{field}"
+
+
+def _technical_observation_key(visit_id: str, field: str) -> str:
+    return f"techobs_{visit_id}_{field}"
+
+
+def _now_sao_paulo() -> datetime:
+    """Data/hora atual no fuso de São Paulo, com fallback para o fuso local."""
+    try:
+        from zoneinfo import ZoneInfo
+
+        return datetime.now(ZoneInfo("America/Sao_Paulo"))
+    except Exception:
+        return datetime.now()
+
+
+def _client_state(client: dict) -> str:
+    """UF do cliente quando o cadastro a possuir (compatível com dados antigos)."""
+    if not isinstance(client, dict):
+        return ""
+    return str(client.get("state") or client.get("uf") or "").strip().upper()
 
 
 def _select_visits_tab() -> str:
@@ -273,6 +316,16 @@ def _build_draft(visit: dict) -> dict:
         "technician": visit.get("technician", ""),
         "caderno_avaliacao": get_caderno_avaliacao(visit),
         "sst_observations": get_sst_observations(visit),
+        "sst_checklist": (
+            dict(visit.get("sst_checklist"))
+            if isinstance(visit.get("sst_checklist"), dict)
+            else {}
+        ),
+        "technical_observations": (
+            dict(visit.get("technical_observations"))
+            if isinstance(visit.get("technical_observations"), dict)
+            else {}
+        ),
     }
 
 
@@ -309,6 +362,26 @@ def _collect_widgets(visit_id: str, draft: dict) -> dict:
         key = _caderno_key(visit_id, field)
         if key in st.session_state:
             caderno[field] = st.session_state[key]
+    # Os widgets de data/hora devolvem objetos date/time; convertemos para
+    # texto antes de persistir para manter o JSON e a sincronização válidos.
+    for field, kind in (
+        ("data_amostragem", "date"),
+        ("hora_inicial", "time"),
+        ("hora_final", "time"),
+    ):
+        if field not in caderno:
+            continue
+        value = caderno[field]
+        if kind == "date":
+            if isinstance(value, datetime):
+                caderno[field] = value.date().isoformat()
+            elif isinstance(value, date):
+                caderno[field] = value.isoformat()
+        else:
+            if isinstance(value, datetime):
+                caderno[field] = value.time().strftime("%H:%M")
+            elif isinstance(value, time):
+                caderno[field] = value.strftime("%H:%M")
     draft["caderno_avaliacao"] = caderno
 
     sst_obs = draft.get("sst_observations")
@@ -319,6 +392,27 @@ def _collect_widgets(visit_id: str, draft: dict) -> dict:
         key = sst_observation_widget_key(visit_id, category_key)
         if key in st.session_state:
             sst_obs[category_key] = str(st.session_state[key] or "")
+
+    sst_answers = draft.get("sst_checklist")
+    if not isinstance(sst_answers, dict):
+        sst_answers = {}
+        draft["sst_checklist"] = sst_answers
+    for category_key, category in SST_CATEGORIES.items():
+        for item in category["items"]:
+            key = sst_widget_key(visit_id, category_key, item["id"])
+            if key in st.session_state:
+                sst_answers[item["id"]] = str(
+                    st.session_state[key] or SST_UNANSWERED
+                )
+
+    technical = draft.get("technical_observations")
+    if not isinstance(technical, dict):
+        technical = {}
+        draft["technical_observations"] = technical
+    for field, _label in TECHNICAL_OBSERVATION_FIELDS:
+        key = _technical_observation_key(visit_id, field)
+        if key in st.session_state:
+            technical[field] = str(st.session_state[key] or "")
     return draft
 
 
@@ -340,6 +434,8 @@ def _persist_draft(visit_id: str, draft: dict, status: str = None) -> bool:
         horario=draft.get("horario"),
         caderno_avaliacao=draft.get("caderno_avaliacao"),
         sst_observations=draft.get("sst_observations"),
+        sst_checklist=draft.get("sst_checklist"),
+        technical_observations=draft.get("technical_observations"),
     )
     if success:
         record_sync()
@@ -406,11 +502,43 @@ def _autosave_sst_observation(visit_id: str, category_key: str):
     _persist_draft(visit_id, draft)
 
 
+def _autosave_sst_answer(visit_id: str, category_key: str, item_id: str):
+    """Salva uma resposta do checklist SST sem exigir o preenchimento completo."""
+    draft = st.session_state.get(_draft_key(visit_id))
+    if draft is None:
+        return
+    key = sst_widget_key(visit_id, category_key, item_id)
+    if key in st.session_state:
+        draft.setdefault("sst_checklist", {})[item_id] = str(
+            st.session_state[key] or SST_UNANSWERED
+        )
+    _collect_widgets(visit_id, draft)
+    _persist_draft(visit_id, draft)
+
+
+def _autosave_technical_observation(visit_id: str, field: str):
+    """Salva uma observação técnica preservada da antiga Nova Visita."""
+    draft = st.session_state.get(_draft_key(visit_id))
+    if draft is None:
+        return
+    key = _technical_observation_key(visit_id, field)
+    if key in st.session_state:
+        draft.setdefault("technical_observations", {})[field] = str(
+            st.session_state[key] or ""
+        )
+    _collect_widgets(visit_id, draft)
+    _persist_draft(visit_id, draft)
+
+
 def _open_visit_for_editing(visit: dict, step: int = None):
     visit_id = visit.get("id", "")
     st.session_state["active_visit_id"] = visit_id
     if step is None:
         step = _first_pending_step(visit)
+        # Equipamentos passaram a ser opcionais: com a identificação pronta,
+        # a visita abre direto no caderno, que é a tela principal.
+        if step == FILL_STEP_EQUIPAMENTOS:
+            step = FILL_STEP_CADERNO
     st.session_state[_step_key(visit_id)] = int(step)
     navigate_to(PAGE_VISITS, visits_tab=VISITS_TAB_FILL)
 
@@ -587,9 +715,10 @@ def _render_visits_overview(visits: dict, clients: dict):
 # ---------------------------------------------------------------------------
 def _render_new_visit(clients: dict):
     render_section_title(
-        "Cadastro de nova visita técnica",
-        "Preencha os dados da empresa, da visita, do checklist de Segurança do Trabalho e das fotografias.",
-        "➕",
+        "Iniciar nova visita",
+        "Selecione a empresa e abra o caderno de avaliação. O checklist e as "
+        "observações são opcionais e ficam dentro da visita.",
+        "▶️",
     )
 
     if not clients:
@@ -602,219 +731,143 @@ def _render_new_visit(clients: dict):
             navigate_to(PAGE_CLIENTS, clients_tab=CLIENTS_TAB_NEW)
         return
 
-    preselected = st.session_state.get("new_visit_client_id")
+    search = st.text_input(
+        "Buscar empresa por nome ou CNPJ",
+        key="new_visit_company_search",
+        placeholder="Digite parte do nome, CNPJ ou responsável...",
+    ).strip().lower()
+
+    items = sorted(clients.items(), key=lambda item: str(item[1].get("name", "")).lower())
+    if search:
+        items = [
+            (cid, c)
+            for cid, c in items
+            if search
+            in " ".join(
+                [
+                    str(c.get("name", "")),
+                    str(c.get("cnpj", "")),
+                    str(c.get("responsible", "")),
+                ]
+            ).lower()
+        ]
+    if not items:
+        st.warning("Nenhuma empresa encontrada para esta busca.")
+        return
+
     client_options = {
-        f"{c.get('name', '—')} — {c.get('cnpj', '—')}": c_id for c_id, c in clients.items()
+        f"{c.get('name', '—')} — {c.get('cnpj', '—')}": c_id for c_id, c in items
     }
     labels = list(client_options.keys())
     ids = list(client_options.values())
-    default_index = 0
-    if preselected in ids:
-        default_index = ids.index(preselected)
 
-    with st.form("new_visit_form"):
-        st.markdown("#### 1. Dados da empresa")
-        selected_client_label = st.selectbox(
-            "Empresa cliente *",
-            labels,
-            index=default_index,
-            key="new_visit_empresa_cliente",
-        )
-        current_client = clients.get(client_options[selected_client_label], {})
-        cnpj_col, responsible_col = st.columns(2)
-        with cnpj_col:
-            cnpj = st.text_input("CNPJ", value=str(current_client.get("cnpj", "")))
-        with responsible_col:
-            responsible = st.text_input(
-                "Nome do responsável pela empresa",
-                value=str(current_client.get("responsible", "")),
-            )
-        address = st.text_input("Endereço", value=str(current_client.get("address", "")))
-        city_col, state_col, segment_col = st.columns(3)
-        with city_col:
-            city = st.text_input("Cidade")
-        with state_col:
-            state = st.text_input("Estado/UF", max_chars=2)
-        with segment_col:
-            segment = st.text_input("Segmento de atividade")
+    if (
+        "new_visit_empresa_cliente" in st.session_state
+        and st.session_state["new_visit_empresa_cliente"] not in labels
+    ):
+        st.session_state.pop("new_visit_empresa_cliente", None)
 
-        st.markdown("#### 2. Dados da visita")
-        technician_name = st.text_input(
-            "Técnico/Avaliador responsável *",
-            value=st.session_state.get("username", "Eng. Técnico"),
-        )
-        worker_name = st.text_input(
-            "Funcionário (identificação da visita)", placeholder="Nome do funcionário"
-        )
-        col1, col2, col3 = st.columns(3)
-        with col1:
-            visit_start = st.date_input(
-                "Data da visita *", value=date.today(), key="new_visit_data_visita"
-            )
-        with col2:
-            visit_time = st.time_input(
-                "Horário de início",
-                value=time(hour=datetime.now().hour, minute=datetime.now().minute),
-                key="new_visit_horario",
-            )
-        with col3:
-            visit_end = st.date_input(
-                "Data de término", value=date.today(), key="new_visit_data_termino"
-            )
-        type_col, status_col = st.columns(2)
-        with type_col:
-            visit_type = st.selectbox(
-                "Tipo de visita",
-                [
-                    "",
-                    "Visita de rotina",
-                    "Inspeção",
-                    "Auditoria",
-                    "Atendimento de ocorrência",
-                    "Outro",
-                ],
-                key="new_visit_tipo",
-            )
-        with status_col:
-            status = st.selectbox(
-                "Status da visita",
-                list(VISIT_STATUSES),
-                index=list(VISIT_STATUSES).index("Em Andamento"),
-                key="new_visit_status",
-            )
-        objective = st.text_area("Objetivo da visita", key="new_visit_objetivo")
+    preselected = st.session_state.get("new_visit_client_id")
+    default_index = ids.index(preselected) if preselected in ids else 0
 
-        st.markdown("#### 3. Checklist de Segurança do Trabalho")
-        st.caption(
-            "Checklist de apoio organizado por categoria. Não substitui avaliação profissional "
-            "nem o cumprimento das normas oficiais aplicáveis."
-        )
-        sst_answers = {}
-        sst_observations = {}
-        for category_key, category in SST_CATEGORIES.items():
-            with st.expander(f"{category['icon']} {category['title']}"):
-                for item in category["items"]:
-                    key = sst_widget_key("new", category_key, item["id"])
-                    sst_answers[key] = st.selectbox(
-                        item["label"],
-                        [SST_UNANSWERED, *SST_OPTIONS],
-                        key=key,
-                    )
-                observation_key = sst_observation_widget_key("new", category_key)
-                sst_observations[observation_key] = st.text_area(
-                    SST_OBSERVATION_LABEL,
-                    placeholder=SST_OBSERVATION_PLACEHOLDER,
-                    height=100,
-                    key=observation_key,
-                )
+    selected_client_label = st.selectbox(
+        "Empresa cliente *",
+        labels,
+        index=default_index,
+        key="new_visit_empresa_cliente",
+    )
+    selected_client_id = client_options[selected_client_label]
+    client = clients.get(selected_client_id, {})
 
-        st.markdown("#### 4. Observações técnicas")
-        obs_general = st.text_area("Observações gerais", key="new_visit_obs_geral")
-        obs_risks = st.text_area("Riscos identificados", key="new_visit_obs_riscos")
-        obs_nonconformities = st.text_area(
-            "Não conformidades", key="new_visit_obs_nao_conformidades"
-        )
-        obs_recommendations = st.text_area(
-            "Recomendações", key="new_visit_obs_recomendacoes"
-        )
-        obs_actions = st.text_area("Ações necessárias", key="new_visit_obs_acoes")
-        obs_deadline = st.text_input(
-            "Prazo recomendado para adequação", key="new_visit_obs_prazo"
+    with st.container(border=True):
+        st.markdown(
+            f"**CNPJ:** {client.get('cnpj') or '—'}  \n"
+            f"**Endereço:** {client.get('address') or '—'}  \n"
+            f"**Responsável:** {client.get('responsible') or '—'}"
         )
 
-        st.markdown("#### 5. Fotografias")
-        uploaded_photos = st.file_uploader(
-            "Envie fotografias da visita (PNG/JPG/JPEG, até 10 MB por arquivo)",
-            type=["png", "jpg", "jpeg"],
-            accept_multiple_files=True,
-            key="new_visit_fotos",
-        )
-        if uploaded_photos:
-            st.caption(f"{len(uploaded_photos)} arquivo(s) selecionado(s) para anexar.")
+    technician_name = st.text_input(
+        "Técnico/Avaliador *",
+        value=st.session_state.get("username", "Eng. Técnico"),
+        key="new_visit_technician",
+    )
+    worker_name = st.text_input(
+        "Funcionário avaliado (opcional)",
+        placeholder="Nome do funcionário",
+        key="new_visit_worker",
+    )
 
-        submitted = st.form_submit_button("Salvar visita", type="primary", width="stretch")
-        if submitted:
-            errors = []
-            if not technician_name.strip():
-                errors.append("Informe o nome do técnico/avaliador responsável.")
-            if visit_end and visit_start and visit_end < visit_start:
-                errors.append("A data de término não pode ser anterior à data da visita.")
-            cnpj_digits = "".join(filter(str.isdigit, str(cnpj or "")))
-            if cnpj_digits and len(cnpj_digits) != 14:
-                errors.append("Informe um CNPJ com 14 dígitos ou deixe o campo vazio.")
-            if errors:
-                for error in errors:
-                    st.error(error)
-            else:
-                end_str = str(visit_end) if visit_end else str(visit_start)
-                with st.spinner("Salvando visita..."):
-                    success, visit_id, message = add_visit(
-                        client_options[selected_client_label],
-                        technician_name.strip(),
-                        str(visit_start),
-                        status=status,
-                        worker_name=worker_name.strip(),
-                        date_start=str(visit_start),
-                        date_end=end_str,
-                        horario=visit_time.strftime("%H:%M") if visit_time else "",
-                        visit_type=visit_type.strip(),
-                        objective=objective.strip(),
-                        company_details={
-                            "cnpj": cnpj.strip(),
-                            "responsible": responsible.strip(),
-                            "address": address.strip(),
-                            "city": city.strip(),
-                            "state": state.strip().upper(),
-                            "segment": segment.strip(),
-                        },
-                        sst_checklist=build_sst_answers("new", sst_answers),
-                        sst_observations=build_sst_observations("new", sst_observations),
-                        technical_observations={
-                            "general": obs_general.strip(),
-                            "risks": obs_risks.strip(),
-                            "non_conformities": obs_nonconformities.strip(),
-                            "recommendations": obs_recommendations.strip(),
-                            "actions": obs_actions.strip(),
-                            "deadline": obs_deadline.strip(),
-                        },
-                    )
-                if not success:
-                    st.error(
-                        f"Falha de persistência: {message}"
-                        if message
-                        else "Não foi possível salvar a visita. Verifique os dados e tente novamente."
-                    )
-                else:
-                    photo_errors = []
-                    for upload in uploaded_photos or []:
-                        photo_ok, photo_message = add_photo_to_visit(
-                            visit_id,
-                            upload.getvalue(),
-                            upload.name,
-                            f"Fotografia anexada no cadastro: {upload.name}",
-                            validate_photo=True,
-                        )
-                        if not photo_ok:
-                            photo_errors.append(f"{upload.name}: {photo_message}")
-                    if photo_errors:
-                        st.warning(
-                            "Visita salva, mas algumas fotografias foram rejeitadas: "
-                            + "; ".join(photo_errors)
-                        )
-                    # Limpa os campos do formulário "new" antes do próximo run
-                    # para que observações de uma visita não apareçam em outra.
-                    set_pending_state(
-                        **{
-                            sst_observation_widget_key("new", category_key): ""
-                            for category_key in SST_CATEGORIES
-                        }
-                    )
-                    st.session_state.pop("new_visit_client_id", None)
-                    st.session_state["active_visit_id"] = visit_id
-                    st.session_state[_step_key(visit_id)] = FILL_STEP_IDENTIFICACAO
-                    record_sync()
-                    set_flash("Visita salva com sucesso! Continue pelo caderno de avaliação.")
-                    navigate_to(PAGE_VISITS, visits_tab=VISITS_TAB_FILL)
+    now = _now_sao_paulo()
+    date_col, time_col = st.columns(2)
+    with date_col:
+        visit_start = st.date_input("Data *", value=now.date(), key="new_visit_data")
+    with time_col:
+        visit_time = st.time_input(
+            "Hora de início *",
+            value=now.time().replace(second=0, microsecond=0),
+            key="new_visit_hora",
+        )
+
+    if st.button(
+        "▶️ Iniciar visita e abrir caderno",
+        key="new_visit_start",
+        type="primary",
+        width="stretch",
+    ):
+        if not technician_name.strip():
+            st.error("Informe o técnico/avaliador responsável.")
+            return
+
+        horario = visit_time.strftime("%H:%M") if visit_time else ""
+        client_name = str(client.get("name") or "")
+        caderno_prefill = {
+            "empresa_avaliada": client_name,
+            "estado": _client_state(client),
+            "funcionario": worker_name.strip(),
+            "avaliador": technician_name.strip(),
+            "nome_avaliador": technician_name.strip(),
+            "data_amostragem": str(visit_start),
+            "hora_inicial": horario,
+        }
+        company_details = {
+            "cnpj": str(client.get("cnpj") or "").strip(),
+            "responsible": str(client.get("responsible") or "").strip(),
+            "address": str(client.get("address") or "").strip(),
+            "city": str(client.get("city") or "").strip(),
+            "state": _client_state(client),
+            "segment": str(client.get("segment") or "").strip(),
+        }
+
+        with st.spinner("Iniciando visita..."):
+            success, visit_id, message = add_visit(
+                selected_client_id,
+                technician_name.strip(),
+                str(visit_start),
+                status="Em Andamento",
+                worker_name=worker_name.strip(),
+                date_start=str(visit_start),
+                date_end=str(visit_start),
+                horario=horario,
+                visit_type="Avaliação de agentes químicos",
+                company_details=company_details,
+                caderno_avaliacao=caderno_prefill,
+            )
+
+        if not success:
+            st.error(f"Não foi possível iniciar a visita: {message}")
+            return
+
+        st.session_state.pop("new_visit_client_id", None)
+        st.session_state["active_visit_id"] = visit_id
+        st.session_state["visit_select_active_synced"] = None
+        st.session_state["draft_loaded_vid"] = None
+        st.session_state[_step_key(visit_id)] = FILL_STEP_CADERNO
+        record_sync()
+        set_flash(
+            f"Visita iniciada para {client_name} em "
+            f"{visit_start.strftime('%d/%m/%Y')} {horario}."
+        )
+        _open_visit_for_editing({"id": visit_id}, step=FILL_STEP_CADERNO)
 
 
 # ---------------------------------------------------------------------------
@@ -1149,12 +1202,41 @@ def _render_field(visit_id: str, cat_key: str, field: dict, answers: dict):
 
 
 def _validate_required(forms: dict):
+    """Checklist técnico normativo (preservado, agora opcional na finalização)."""
     pending = []
     for cat_key, cat_info in SECTIONS:
         answered, total = section_completion(cat_key, forms.get(cat_key, {}))
         if answered < total:
             pending.append((cat_info["title"], total - answered))
     return pending
+
+
+def _validate_caderno_required(caderno: dict) -> list[str]:
+    """Lista os rótulos dos campos essenciais do caderno ainda vazios."""
+    caderno = caderno if isinstance(caderno, dict) else {}
+    return [
+        label
+        for field, label in CADERNO_REQUIRED_FIELDS
+        if not str(caderno.get(field) or "").strip()
+    ]
+
+
+def _finalization_problems(visit: dict, caderno: dict) -> list[str]:
+    """Mensagem única de pendências: campos essenciais do caderno + assinaturas."""
+    problems = []
+    missing_fields = _validate_caderno_required(caderno)
+    if missing_fields:
+        problems.append(
+            "Preencha os campos essenciais do caderno: "
+            + ", ".join(missing_fields)
+            + "."
+        )
+    pending_signatures = missing_signatures(visit)
+    if pending_signatures:
+        problems.append(
+            "Assinaturas pendentes: " + ", ".join(pending_signatures) + "."
+        )
+    return problems
 
 
 # ---------------------------------------------------------------------------
@@ -1831,16 +1913,10 @@ def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
                 _sync_caderno_date_time_widgets(visit_id, draft, [("data_amostragem", "date"), ("hora_inicial", "time"), ("hora_final", "time")])
                 _persist_signatures(visit_id)
                 _persist_draft(visit_id, draft)
-                pending = _validate_required(draft["forms"])
                 fresh_visit2 = load_visits().get(visit_id, visit)
-                # Validação compartilhada com o pacote modular de extensões.
-                equipment_and_signatures_ok, extra_problems = finalize_visit_guard(fresh_visit2)
-                problems = []
-                if pending:
-                    detail = "; ".join(f"{title}: {count} pendente(s)" for title, count in pending)
-                    problems.append(f"Checklist técnico pendente: {detail}.")
-                if not equipment_and_signatures_ok:
-                    problems.extend(f"{problem}." for problem in extra_problems)
+                caderno2 = get_caderno_avaliacao(fresh_visit2)
+                # O checklist técnico e os equipamentos são opcionais.
+                problems = _finalization_problems(fresh_visit2, caderno2)
                 if problems:
                     st.error(" ".join(problems))
                 else:
@@ -1923,38 +1999,142 @@ def _render_modular_resources(visit_id: str) -> None:
 
 
 def _render_sst_checklist(visit_id: str, visit: dict, draft: dict):
-    """Renderiza o checklist SST da visita com observações individuais por tópico."""
-    st.markdown("#### 3. Checklist de Segurança do Trabalho")
-    st.caption(
-        "Checklist de apoio organizado por categoria. Não substitui avaliação profissional "
-        "nem o cumprimento das normas oficiais aplicáveis."
-    )
-    answers = visit.get("sst_checklist")
-    answers = answers if isinstance(answers, dict) else {}
-    observations = draft.get("sst_observations") or {}
+    """Checklist SST opcional (Conforme/Não conforme/Não aplicável) da visita."""
+    with st.expander(
+        "✅ Checklist de Segurança do Trabalho "
+        "(Conforme / Não conforme / Não aplicável) (opcional)",
+        expanded=False,
+    ):
+        st.caption(
+            "Checklist de apoio organizado por categoria. Não substitui avaliação "
+            "profissional nem o cumprimento das normas oficiais aplicáveis. "
+            "As respostas são salvas automaticamente."
+        )
+        answers = draft.get("sst_checklist")
+        if not isinstance(answers, dict):
+            answers = dict(visit.get("sst_checklist") or {})
+            draft["sst_checklist"] = answers
+        observations = draft.get("sst_observations") or {}
 
-    for category_key, category in SST_CATEGORIES.items():
-        with st.expander(f"{category['icon']} {category['title']}", expanded=False):
-            for item in category["items"]:
-                value = answers.get(item["id"], SST_UNANSWERED)
-                st.markdown(f"- **{item['label']}:** {html.escape(str(value))}")
-            key = sst_observation_widget_key(visit_id, category_key)
-            st.session_state.setdefault(key, str(observations.get(category_key) or ""))
-            st.text_area(
-                SST_OBSERVATION_LABEL,
-                key=key,
-                placeholder=SST_OBSERVATION_PLACEHOLDER,
-                height=100,
-                persist_state="session",
-                on_change=_autosave_sst_observation,
-                args=(visit_id, category_key),
-            )
+        for category_key, category in SST_CATEGORIES.items():
+            with st.expander(f"{category['icon']} {category['title']}", expanded=False):
+                for item in category["items"]:
+                    key = sst_widget_key(visit_id, category_key, item["id"])
+                    options = [SST_UNANSWERED, *SST_OPTIONS]
+                    current = str(answers.get(item["id"], SST_UNANSWERED))
+                    if key not in st.session_state:
+                        index = options.index(current) if current in options else 0
+                        st.selectbox(
+                            item["label"],
+                            options,
+                            index=index,
+                            key=key,
+                            on_change=_autosave_sst_answer,
+                            args=(visit_id, category_key, item["id"]),
+                        )
+                    else:
+                        st.selectbox(
+                            item["label"],
+                            options,
+                            key=key,
+                            on_change=_autosave_sst_answer,
+                            args=(visit_id, category_key, item["id"]),
+                        )
+                obs_key = sst_observation_widget_key(visit_id, category_key)
+                st.session_state.setdefault(
+                    obs_key, str(observations.get(category_key) or "")
+                )
+                st.text_area(
+                    SST_OBSERVATION_LABEL,
+                    key=obs_key,
+                    placeholder=SST_OBSERVATION_PLACEHOLDER,
+                    height=100,
+                    on_change=_autosave_sst_observation,
+                    args=(visit_id, category_key),
+                )
+
+
+def _render_technical_observations_section(visit_id: str, draft: dict):
+    """Observações técnicas preservadas da antiga Nova Visita (opcionais)."""
+    with st.expander("📝 Observações técnicas (opcional)", expanded=False):
+        st.caption(
+            "Campos preservados da tela anterior. Preencha somente quando fizer "
+            "sentido para a visita; são salvos automaticamente."
+        )
+        technical = draft.get("technical_observations")
+        if not isinstance(technical, dict):
+            technical = {}
+            draft["technical_observations"] = technical
+        for field, label in TECHNICAL_OBSERVATION_FIELDS:
+            key = _technical_observation_key(visit_id, field)
+            if field == "deadline":
+                if key not in st.session_state:
+                    st.text_input(
+                        label,
+                        value=str(technical.get(field) or ""),
+                        key=key,
+                        on_change=_autosave_technical_observation,
+                        args=(visit_id, field),
+                    )
+                else:
+                    st.text_input(
+                        label,
+                        key=key,
+                        on_change=_autosave_technical_observation,
+                        args=(visit_id, field),
+                    )
+                continue
+            if key not in st.session_state:
+                st.text_area(
+                    label,
+                    value=str(technical.get(field) or ""),
+                    key=key,
+                    height=110,
+                    on_change=_autosave_technical_observation,
+                    args=(visit_id, field),
+                )
+            else:
+                st.text_area(
+                    label,
+                    key=key,
+                    height=110,
+                    on_change=_autosave_technical_observation,
+                    args=(visit_id, field),
+                )
+
+
+def _render_equipment_optional(visit_id: str, visit: dict):
+    """Equipamentos continuam disponíveis, agora como etapa opcional."""
+    with st.expander("🧰 Equipamentos utilizados (opcional)", expanded=False):
+        st.caption(
+            "Selecione os equipamentos quando forem utilizados. A visita pode "
+            "ser finalizada sem equipamentos."
+        )
+        _render_equipamentos_step(visit_id, visit)
+
+
+def _render_step_navigation(visit_id: str, draft: dict, step: int):
+    """Barra de progresso navegável: Identificação, Equipamentos e Caderno."""
+    columns = st.columns(FILL_TOTAL_STEPS)
+    for index, column in enumerate(columns):
+        with column:
+            if st.button(
+                FILL_STEP_BUTTON_LABELS[index],
+                key=f"step_nav_{visit_id}_{index}",
+                type=("primary" if index == step else "secondary"),
+                width="stretch",
+            ):
+                _collect_widgets(visit_id, draft)
+                _persist_draft(visit_id, draft)
+                st.session_state[_step_key(visit_id)] = index
+                st.rerun()
 
 
 def _render_fill_tab(visits: dict):
     render_section_title(
         "Preenchimento da visita",
-        "Siga a sequência: Identificação da visita, Equipamentos utilizados e Caderno de Avaliação.",
+        "O Caderno de Avaliação é a tela principal. Identificação e Equipamentos "
+        "ficam disponíveis na barra de etapas, sem bloquear o caderno.",
         "✍️",
     )
 
@@ -2000,6 +2180,7 @@ def _render_fill_tab(visits: dict):
         unsafe_allow_html=True,
     )
     _render_progress(selected_id, draft, step)
+    _render_step_navigation(selected_id, draft, step)
     st.markdown("---")
 
     if step == FILL_STEP_IDENTIFICACAO:
@@ -2011,6 +2192,9 @@ def _render_fill_tab(visits: dict):
 
     st.markdown("---")
     _render_sst_checklist(selected_id, visit, draft)
+    _render_technical_observations_section(selected_id, draft)
+    if step != FILL_STEP_EQUIPAMENTOS:
+        _render_equipment_optional(selected_id, visit)
 
     _render_modular_resources(selected_id)
 

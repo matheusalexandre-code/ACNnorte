@@ -349,7 +349,14 @@ def test_xano_sync_sends_and_recovers_observations(isolated_storage, monkeypatch
 # ---------------------------------------------------------------------------
 # 12 — interface Streamlit (preenchimento, independência e persistência)
 # ---------------------------------------------------------------------------
-def test_new_visit_form_has_14_independent_observation_fields(isolated_storage):
+def test_new_visit_form_is_lean_and_checklist_lives_inside_visit(isolated_storage):
+    """A Nova Visita agora é enxuta; o checklist/observações ficam na visita.
+
+    Ajuste do teste anterior: o formulário longo de Nova Visita foi substituído
+    pela tela "Iniciar nova visita". O checklist SST e as 14 observações foram
+    movidos para dentro da visita (aba de preenchimento), por isso este teste
+    verifica apenas os campos enxutos da criação.
+    """
     _create_client()
     at = _authenticated_app()
     at.session_state["current_page"] = "Nova Visita"
@@ -357,7 +364,52 @@ def test_new_visit_form_has_14_independent_observation_fields(isolated_storage):
     at.run()
 
     assert not at.exception
-    keys = [sst_observation_widget_key("new", key) for key in SST_CATEGORIES]
+    select_labels = [widget.label for widget in at.selectbox]
+    text_labels = [widget.label for widget in at.text_input]
+    assert "Empresa cliente *" in select_labels
+    assert "Técnico/Avaliador *" in text_labels
+    assert "Funcionário avaliado (opcional)" in text_labels
+    assert [widget.label for widget in at.date_input] == ["Data *"]
+    assert [widget.label for widget in at.time_input] == ["Hora de início *"]
+    assert any(
+        button.label == "▶️ Iniciar visita e abrir caderno" for button in at.button
+    )
+    assert not any(
+        str(getattr(widget, "key", "")).startswith("sst_obs_new_")
+        for widget in at.text_area
+    )
+    assert not any(
+        str(getattr(widget, "key", "")).startswith("sst_new_")
+        for widget in at.selectbox
+    )
+    assert SST_UNANSWERED == "Não avaliado"
+
+
+def test_visit_fill_has_14_independent_observation_fields(isolated_storage, monkeypatch):
+    """As 14 observações continuam independentes e persistidas dentro da visita.
+
+    Ajuste do teste anterior: em vez de preencher as observações no formulário
+    de Nova Visita (removido), cria-se a visita e abre-se o caderno para
+    confirmar que os mesmos campos continuam disponíveis e salvos.
+    """
+    monkeypatch.setattr(visits_view, "photo_input", lambda *args, **kwargs: None)
+    monkeypatch.setattr(visits_view, "signature_pad", lambda *args, **kwargs: None)
+
+    client_id = _create_client()
+    ok, visit_id, _ = storage.add_visit(
+        client_id, "Técnico SST", "2026-11-24", status="Em Andamento"
+    )
+    assert ok
+
+    at = _authenticated_app()
+    at.session_state["current_page"] = "Nova Visita"
+    at.session_state["visits_tab"] = "✍️ Preencher Visita"
+    at.session_state["active_visit_id"] = visit_id
+    at.session_state[f"form_step_{visit_id}"] = 2
+    at.run()
+
+    assert not at.exception
+    keys = [sst_observation_widget_key(visit_id, key) for key in SST_CATEGORIES]
     for key in keys:
         widget = at.get_by_key(key)
         assert widget.value == "", key
@@ -369,16 +421,15 @@ def test_new_visit_form_has_14_independent_observation_fields(isolated_storage):
     assert at.session_state[keys[1]] == OBS_EPC
     assert all(at.session_state[key] == "" for key in keys[2:])
 
-    at.button(key="FormSubmitter:new_visit_form-Salvar visita").click().run()
+    at.button(key=f"save_{visit_id}").click().run()
     assert not at.exception
 
     visits = storage.load_visits()
     assert len(visits) == 1
-    saved = next(iter(visits.values()))
+    saved = visits[visit_id]
     assert saved["sst_observations"]["epi"] == OBS_EPI
     assert saved["sst_observations"]["epc"] == OBS_EPC
     assert saved["sst_observations"]["sinalizacao"] == ""
-    assert all(at.session_state[key] == "" for key in keys), "campos 'new' devem ser limpos"
     assert SST_UNANSWERED == "Não avaliado"
 
 

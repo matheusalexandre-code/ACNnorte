@@ -141,6 +141,39 @@ Alterar Senha e Gerenciar Usuários), no celular e no desktop.
    novamente em **☰ Menu** para fechar.
 3. No celular, escolher uma página no menu fecha a sidebar sozinha.
 
+## Iniciar visita e abrir caderno
+
+A criação de visita agora é enxuta e leva direto ao **Caderno de Avaliação**,
+que é a tela principal do trabalho em campo. O checklist de Segurança do
+Trabalho, as observações técnicas, os equipamentos, as fotografias e as
+assinaturas continuam disponíveis dentro da visita, mas como etapas opcionais.
+
+### Como usar
+
+1. No Painel Inicial, clique em **▶️ Iniciar nova visita** (ou abra
+   **Visitas Técnicas → ➕ Iniciar Visita**).
+2. Informe a empresa cliente, o técnico/avaliador, a data e a hora de início.
+   O funcionário avaliado é opcional nesta etapa.
+3. Confira os dados pré-preenchidos e clique em
+   **▶️ Iniciar visita e abrir caderno**.
+4. A visita é criada e aberta diretamente na etapa **Caderno**, já com empresa,
+   avaliador, data e hora preenchidos a partir da identificação.
+5. Preencha os dados essenciais do caderno (empresa avaliada, agente químico,
+   data de amostragem e funcionário) e salve. O checklist SST, as observações
+   técnicas, os equipamentos, as fotos e as assinaturas podem ser completados
+   quando necessário.
+
+### Finalização
+
+A finalização não exige mais o checklist técnico completo nem equipamentos.
+São exigidos apenas os dados essenciais do caderno e as assinaturas. Quando
+algum campo obrigatório estiver vazio, o sistema lista os campos pendentes em
+uma única mensagem em português.
+
+Visitas antigas continuam abrindo e exportando normalmente para PDF e Excel,
+pois o caderno permanece armazenado em `visit["caderno_avaliacao"]` e os campos
+novos são opcionais.
+
 ## Arquivos principais alterados
 
 - `src/main.py` — menu lateral, destaque da página e roteamento.

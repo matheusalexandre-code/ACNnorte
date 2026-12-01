@@ -152,7 +152,7 @@ def render_main_dashboard():
     render_section_title("Acesso rápido", "Nova visita, histórico e relatórios em um clique.", "⚡")
     sc1, sc2, sc3, sc4 = st.columns(4)
     with sc1:
-        if st.button("➕ Nova visita", key="dash_new_visit", width="stretch"):
+        if st.button("▶️ Iniciar nova visita", key="dash_new_visit", type="primary", width="stretch"):
             navigate_to(PAGE_VISITS, visits_tab=VISITS_TAB_NEW)
     with sc2:
         if st.button("🗂️ Histórico de visitas", key="dash_history", width="stretch"):
