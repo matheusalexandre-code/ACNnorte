@@ -728,16 +728,118 @@ def _photo_meta(local_photo: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+# Tipos de arquivo enviados para a tabela ``photos`` do Xano. Todos usam o
+# mesmo endpoint; o tipo fica registrado nos metadados da legenda.
+MEDIA_KIND_PHOTO = "photo"
+MEDIA_KIND_WORKER = "worker"
+MEDIA_KIND_SIGNATURE = "signature"
+
+
+def _media_items(local_visit: dict) -> list[dict]:
+    """Lista os arquivos da visita que devem existir no Xano.
+
+    Cada item aponta para o dicionário local (``target``) onde ficam
+    ``xano_id``, ``xano_image`` e ``xano_uploaded_path``.
+    """
+    items: list[dict] = []
+    photos = local_visit.get("photos")
+    if isinstance(photos, list):
+        for photo in photos:
+            if not isinstance(photo, dict):
+                continue
+            meta = _photo_meta(photo)
+            meta["kind"] = MEDIA_KIND_PHOTO
+            items.append(
+                {
+                    "target": photo,
+                    "path": _as_text(photo.get("path")),
+                    "filename": _as_text(photo.get("filename") or photo.get("saved_filename")),
+                    "description": photo.get("description"),
+                    "meta": meta,
+                    "display_order": photo.get("display_order", 0) or 0,
+                }
+            )
+
+    worker = local_visit.get("worker")
+    if not isinstance(worker, dict):
+        worker = {}
+        if local_visit.get("worker_photo"):
+            local_visit["worker"] = worker
+    worker_path = _as_text(worker.get("photo_path") or local_visit.get("worker_photo"))
+    if worker_path or worker.get("xano_id"):
+        items.append(
+            {
+                "target": worker,
+                "path": worker_path,
+                "filename": _as_text(worker.get("photo_filename")) or os.path.basename(worker_path),
+                "description": "Foto do funcionário",
+                "meta": {
+                    "kind": MEDIA_KIND_WORKER,
+                    "name": _as_text(worker.get("name") or local_visit.get("worker_name")),
+                    "filename": _as_text(worker.get("photo_filename")),
+                },
+                "display_order": 0,
+            }
+        )
+
+    signatures = local_visit.get("signatures")
+    if isinstance(signatures, dict):
+        for role, info in signatures.items():
+            if not isinstance(info, dict):
+                continue
+            sig_path = _as_text(info.get("path"))
+            if not sig_path and not info.get("xano_id"):
+                continue
+            items.append(
+                {
+                    "target": info,
+                    "path": sig_path,
+                    "filename": _as_text(info.get("filename")) or os.path.basename(sig_path),
+                    "description": f"Assinatura ({role})",
+                    "meta": {
+                        "kind": MEDIA_KIND_SIGNATURE,
+                        "role": str(role),
+                        "name": _as_text(info.get("name")),
+                        "signed_at": _as_text(info.get("signed_at")),
+                        "filename": _as_text(info.get("filename")),
+                    },
+                    "display_order": 0,
+                }
+            )
+    return items
+
+
+def _file_fingerprint(path: str) -> str:
+    """Identifica a versão de um arquivo (caminho, data e tamanho).
+
+    Assinaturas regravadas usam o mesmo nome de arquivo; comparar só o caminho
+    não detectaria a troca.
+    """
+    try:
+        stat = os.stat(path)
+        return f"{path}|{int(stat.st_mtime_ns)}|{stat.st_size}"
+    except OSError:
+        return ""
+
+
+def _clear_remote_refs(target: dict) -> None:
+    for key in ("xano_id", "xano_image", "xano_uploaded_path", "xano_synced_at"):
+        target.pop(key, None)
+
+
 def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
-    """Garante que cada foto local da visita exista no Xano (upload idempotente)."""
+    """Garante no Xano as fotos, a foto do funcionário e as assinaturas da visita.
+
+    - arquivo novo: envia (POST /photos);
+    - arquivo substituído (caminho diferente do último enviado): reenvia a
+      imagem no mesmo registro (PATCH /photos/{id} com o arquivo);
+    - arquivo removido localmente depois de enviado: exclui no Xano;
+    - registro recuperado do Xano sem arquivo local: mantém a referência.
+    """
     xano_visit_id = local_visit.get("xano_id")
     if not xano_visit_id:
         return
-    photos = local_visit.get("photos")
-    if not isinstance(photos, list):
-        return
 
-    # Índice remoto por id para evitar duplicatas.
     remote_by_id: dict[int, dict] = {}
     try:
         for item in _list_all(client, "/photos", {"visit_id": int(xano_visit_id)}):
@@ -746,41 +848,60 @@ def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
     except Exception as exc:
         _log(f"não foi possível listar fotos remotas da visita {xano_visit_id}: {exc}")
 
-    for photo in photos:
-        if not isinstance(photo, dict):
-            continue
-        local_path = _as_text(photo.get("path"))
-        if not local_path or not os.path.exists(local_path):
-            # Sem arquivo local não há upload possível; mantém metadados.
-            continue
-
-        caption = _photo_caption(photo.get("description"), _photo_meta(photo))
-        xano_photo_id = photo.get("xano_id")
+    for media in _media_items(local_visit):
+        target = media["target"]
+        local_path = media["path"]
+        xano_id = target.get("xano_id")
+        uploaded_path = _as_text(target.get("xano_uploaded_path"))
+        caption = _photo_caption(media["description"], media["meta"])
+        order = str(media["display_order"])
         try:
-            if xano_photo_id and int(xano_photo_id) in remote_by_id:
-                # Atualiza metadados se necessário.
-                client.patch(
-                    f"/photos/{int(xano_photo_id)}",
-                    data={"caption": caption, "display_order": str(photo.get("display_order", 0) or 0)},
-                )
+            has_file = bool(local_path) and os.path.exists(local_path)
+            if not has_file:
+                if xano_id and uploaded_path and not local_path:
+                    # Removido localmente depois de enviado: remove no Xano.
+                    try:
+                        client.delete(f"/photos/{int(xano_id)}")
+                    except XanoError as exc:
+                        _log(f"falha ao excluir arquivo {xano_id} no Xano: {exc}")
+                    _clear_remote_refs(target)
                 continue
 
+            known_remote = bool(xano_id) and (
+                not remote_by_id or int(xano_id) in remote_by_id
+            )
+            fingerprint = _file_fingerprint(local_path)
+            if known_remote and uploaded_path in (fingerprint, local_path):
+                client.patch(f"/photos/{int(xano_id)}", data={"caption": caption, "display_order": order})
+                continue
+
+            filename = media["filename"] or os.path.basename(local_path) or "arquivo.png"
             with open(local_path, "rb") as fh:
-                filename = _as_text(photo.get("filename") or os.path.basename(local_path)) or "foto.jpg"
                 files = {"image": (filename, fh, "application/octet-stream")}
-                data = {
-                    "visit_id": str(int(xano_visit_id)),
-                    "caption": caption,
-                    "display_order": str(photo.get("display_order", 0) or 0),
-                }
-                created = client.post("/photos", data=data, files=files)
-            if isinstance(created, dict) and created.get("id") is not None:
-                photo["xano_id"] = int(created["id"])
-                if isinstance(created.get("image"), dict):
-                    photo["xano_image"] = created["image"]
-                photo["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                if known_remote:
+                    # Arquivo substituído: troca a imagem no mesmo registro.
+                    result = client.patch(
+                        f"/photos/{int(xano_id)}",
+                        data={"caption": caption, "display_order": order},
+                        files=files,
+                    )
+                else:
+                    result = client.post(
+                        "/photos",
+                        data={"visit_id": str(int(xano_visit_id)), "caption": caption, "display_order": order},
+                        files=files,
+                    )
+            if isinstance(result, dict) and isinstance(result.get("photo"), dict):
+                result = result["photo"]
+            if isinstance(result, dict) and result.get("id") is not None:
+                target["xano_id"] = int(result["id"])
+                if isinstance(result.get("image"), dict):
+                    target["xano_image"] = result["image"]
+                target["xano_uploaded_path"] = fingerprint
+                target["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         except Exception as exc:
-            _log(f"falha ao sincronizar foto {photo.get('id')} da visita {xano_visit_id}: {exc}")
+            _handle_auth_error(exc)
+            _log(f"falha ao sincronizar arquivo ({media['meta'].get('kind')}) da visita {xano_visit_id}: {exc}")
 
 
 def delete_photo(local_photo: Mapping[str, Any], client: XanoClient | None = None,
@@ -885,7 +1006,8 @@ def _remote_visit_to_local(remote: Mapping[str, Any], existing: dict | None = No
         sigs[role] = cur
     local["signatures"] = sigs
 
-    # Fotos: preserva locais e mescla metadados remotos.
+    # Fotos: preserva locais e mescla metadados remotos. Foto do funcionário e
+    # assinaturas também ficam na tabela photos, identificadas por "kind".
     local_photos = local.get("photos") if isinstance(local.get("photos"), list) else []
     by_xano = {int(p.get("xano_id")): p for p in local_photos if isinstance(p, dict) and p.get("xano_id")}
     for rp in photos_remote:
@@ -893,6 +1015,34 @@ def _remote_visit_to_local(remote: Mapping[str, Any], existing: dict | None = No
             continue
         rid = int(rp["id"])
         desc, meta = _unpack_caption(rp.get("caption"))
+        kind = _as_text(meta.get("kind")) or MEDIA_KIND_PHOTO
+        if kind == MEDIA_KIND_WORKER:
+            worker = local.get("worker") if isinstance(local.get("worker"), dict) else {}
+            worker = dict(worker)
+            worker["xano_id"] = rid
+            if isinstance(rp.get("image"), dict):
+                worker["xano_image"] = rp["image"]
+            if meta.get("filename") and not worker.get("photo_filename"):
+                worker["photo_filename"] = meta.get("filename")
+            worker.setdefault("photo_path", "")
+            local["worker"] = worker
+            continue
+        if kind == MEDIA_KIND_SIGNATURE:
+            role = _as_text(meta.get("role"))
+            if not role:
+                continue
+            signatures = local.get("signatures") if isinstance(local.get("signatures"), dict) else {}
+            info = dict(signatures.get(role) or {}) if isinstance(signatures.get(role), dict) else {}
+            info["xano_id"] = rid
+            if isinstance(rp.get("image"), dict):
+                info["xano_image"] = rp["image"]
+            for key in ("name", "signed_at", "filename"):
+                if meta.get(key) and not info.get(key):
+                    info[key] = meta.get(key)
+            info.setdefault("path", "")
+            signatures[role] = info
+            local["signatures"] = signatures
+            continue
         target = by_xano.get(rid)
         if not target:
             # Foto conhecida apenas no Xano: registra referência remota.
@@ -908,6 +1058,9 @@ def _remote_visit_to_local(remote: Mapping[str, Any], existing: dict | None = No
             if meta.get(k) and not target.get(k):
                 target[k] = meta.get(k)
     local["photos"] = local_photos
+    report = visit_data.get("pdf_report_url")
+    if isinstance(report, dict) and report:
+        local["pdf_report"] = {"xano_file": report, "url": remote_file_url(report)}
     local["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     local.setdefault("created_at", _as_text(visit_data.get("created_at")))
     local["updated_at"] = _as_text(visit_data.get("updated_at") or local.get("updated_at") or "")
@@ -960,6 +1113,284 @@ def pull_visits(token: str | None = None) -> list[dict]:
             except Exception as exc:
                 _log(f"falha ao recuperar visita {vid}: {exc}")
     return result
+
+
+# ---------------------------------------------------------------------------
+# Arquivos remotos (download), relatório PDF, clientes e usuários
+# ---------------------------------------------------------------------------
+
+def _instance_origin() -> str:
+    """Origem da instância Xano (ex.: https://x8ki-...xano.io) a partir da URL da API."""
+    from urllib.parse import urlparse
+
+    _load_streamlit_secrets()
+    base = (os.getenv("XANO_BASE_URL", "") or "").strip()
+    parsed = urlparse(base)
+    if not parsed.scheme or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def remote_file_url(meta: Mapping[str, Any] | None) -> str:
+    """URL pública de um arquivo salvo no Xano (imagem ou anexo)."""
+    if not isinstance(meta, Mapping):
+        return ""
+    url = _as_text(meta.get("url")).strip()
+    if url:
+        return url
+    path = _as_text(meta.get("path")).strip()
+    if not path:
+        return ""
+    if path.startswith("http://") or path.startswith("https://"):
+        return path
+    origin = _instance_origin()
+    if not origin:
+        return ""
+    return origin + (path if path.startswith("/") else "/" + path)
+
+
+def download_remote_file(meta: Mapping[str, Any] | None, dest_dir: str, filename: str = "") -> str:
+    """Baixa um arquivo público do Xano para ``dest_dir`` e devolve o caminho local."""
+    import requests
+
+    url = remote_file_url(meta)
+    if not url:
+        return ""
+    name = filename or _as_text((meta or {}).get("name")) or os.path.basename(url.split("?", 1)[0])
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._") or "arquivo"
+    os.makedirs(dest_dir, exist_ok=True)
+    path = os.path.join(dest_dir, name)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path
+    try:
+        response = requests.get(url, timeout=30)
+        if response.status_code != 200 or not response.content:
+            _log(f"download de {url} falhou: HTTP {response.status_code}")
+            return ""
+        with open(path, "wb") as fh:
+            fh.write(response.content)
+        return path
+    except Exception as exc:
+        _log(f"download de {url} falhou: {exc}")
+        return ""
+
+
+def materialize_visit_media(local_visit: dict, photos_dir: str, worker_dir: str, signatures_dir: str) -> bool:
+    """Baixa do Xano os arquivos da visita que não existem no disco.
+
+    Usado ao recuperar dados depois de um reinício e antes de gerar o PDF.
+    Devolve ``True`` quando algum caminho local foi preenchido.
+    """
+    changed = False
+    visit_key = re.sub(r"[^A-Za-z0-9_-]+", "_", _as_text(local_visit.get("id")) or "visita")
+
+    photos = local_visit.get("photos") if isinstance(local_visit.get("photos"), list) else []
+    for index, photo in enumerate(photos):
+        if not isinstance(photo, dict) or not isinstance(photo.get("xano_image"), dict):
+            continue
+        path = _as_text(photo.get("path"))
+        if path and os.path.exists(path):
+            continue
+        original = _as_text(photo.get("filename") or photo.get("xano_image", {}).get("name")) or "foto.jpg"
+        ext = os.path.splitext(original)[1] or ".jpg"
+        name = f"{visit_key}_{_as_text(photo.get('id')) or index}{ext}"
+        new_path = download_remote_file(photo["xano_image"], photos_dir, name)
+        if new_path:
+            photo["path"] = new_path
+            photo["saved_filename"] = os.path.basename(new_path)
+            photo["xano_uploaded_path"] = _file_fingerprint(new_path)
+            changed = True
+
+    worker = local_visit.get("worker")
+    if isinstance(worker, dict) and isinstance(worker.get("xano_image"), dict):
+        path = _as_text(worker.get("photo_path"))
+        if not (path and os.path.exists(path)):
+            original = _as_text(worker.get("photo_filename") or worker["xano_image"].get("name")) or "funcionario.jpg"
+            ext = os.path.splitext(original)[1] or ".jpg"
+            new_path = download_remote_file(worker["xano_image"], worker_dir, f"{visit_key}_worker{ext}")
+            if new_path:
+                worker["photo_path"] = new_path
+                worker["xano_uploaded_path"] = _file_fingerprint(new_path)
+                changed = True
+
+    signatures = local_visit.get("signatures")
+    if isinstance(signatures, dict):
+        for role, info in signatures.items():
+            if not isinstance(info, dict) or not isinstance(info.get("xano_image"), dict):
+                continue
+            path = _as_text(info.get("path"))
+            if path and os.path.exists(path):
+                continue
+            role_key = re.sub(r"[^A-Za-z0-9_-]+", "_", str(role))
+            new_path = download_remote_file(info["xano_image"], signatures_dir, f"{visit_key}_{role_key}.png")
+            if new_path:
+                info["path"] = new_path
+                info["xano_uploaded_path"] = _file_fingerprint(new_path)
+                changed = True
+    return changed
+
+
+def upload_visit_report(local_visit: Mapping[str, Any], pdf_path: str, token: str | None = None) -> dict | None:
+    """Envia o PDF do relatório para o Xano (campo visits.pdf_report_url)."""
+    xano_visit_id = local_visit.get("xano_id") if isinstance(local_visit, Mapping) else None
+    if not xano_visit_id or not pdf_path or not os.path.exists(pdf_path):
+        return None
+    if not sync_enabled(token):
+        return None
+    try:
+        with _client(token) as client, open(pdf_path, "rb") as fh:
+            files = {"report": (os.path.basename(pdf_path), fh, "application/pdf")}
+            result = client.post(f"/visits/{int(xano_visit_id)}/report", data={}, files=files)
+        report = result.get("pdf_report_url") if isinstance(result, dict) else None
+        if isinstance(report, dict):
+            return {
+                "xano_file": report,
+                "url": remote_file_url(report),
+                "uploaded_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "filename": os.path.basename(pdf_path),
+            }
+    except Exception as exc:
+        _handle_auth_error(exc)
+        _log(f"falha ao enviar o PDF da visita {local_visit.get('id')}: {exc}")
+    return None
+
+
+def pull_clients(token: str | None = None) -> list[dict]:
+    """Lista os clientes ativos do Xano no formato local."""
+    if not sync_enabled(token):
+        return []
+    try:
+        with _client(token) as client:
+            remotes = _list_all(client, "/clients")
+    except Exception as exc:
+        _handle_auth_error(exc)
+        _log(f"falha ao listar clientes no Xano: {exc}")
+        return []
+    result = []
+    for remote in remotes:
+        if not isinstance(remote, dict) or remote.get("id") is None:
+            continue
+        if remote.get("active") is False:
+            continue
+        rid = int(remote["id"])
+        result.append(
+            {
+                "id": f"xano_{rid}",
+                "xano_id": rid,
+                "name": _as_text(remote.get("name")).strip(),
+                "cnpj": _as_text(remote.get("cnpj")).strip(),
+                "address": _as_text(remote.get("address")).strip(),
+                "responsible": _as_text(remote.get("responsible_person")).strip(),
+                "phone": _as_text(remote.get("phone")).strip(),
+                "email": _as_text(remote.get("email")).strip(),
+                "created_at": _as_text(remote.get("created_at")),
+                "xano_synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+        )
+    return result
+
+
+# Usuários do aplicativo (login por nome) espelhados na tabela users do Xano.
+# Usam um e-mail técnico neste domínio; a senha é aleatória e nunca usada.
+APP_USER_EMAIL_DOMAIN = "usuarios.acnnorte.com.br"
+
+
+def app_user_email(user_id: str) -> str:
+    local = re.sub(r"[^a-z0-9._-]+", ".", _as_text(user_id).lower()).strip(".") or "usuario"
+    return f"{local}@{APP_USER_EMAIL_DOMAIN}"
+
+
+def _list_remote_app_users(client: XanoClient) -> list[dict]:
+    return [
+        item for item in _list_all(client, "/users")
+        if isinstance(item, dict) and _as_text(item.get("email")).lower().endswith("@" + APP_USER_EMAIL_DOMAIN)
+    ]
+
+
+def push_app_users(users: dict, token: str | None = None) -> dict:
+    """Garante no Xano um registro para cada usuário do aplicativo.
+
+    Atualiza ``xano_user_id`` nos registros locais e o status (ativo/bloqueado).
+    Exige que a conta de serviço tenha o papel "administrador" no Xano; sem
+    isso, registra o motivo no log e não altera nada.
+    """
+    if not sync_enabled(token) or not isinstance(users, dict):
+        return users
+    import secrets
+
+    try:
+        with _client(token) as client:
+            remote_by_email = {
+                _as_text(item.get("email")).lower(): item for item in _list_remote_app_users(client)
+            }
+            for record in users.values():
+                if not isinstance(record, dict):
+                    continue
+                email = app_user_email(record.get("user_id") or record.get("name"))
+                wanted_status = "ativo" if record.get("active", True) else "bloqueado"
+                remote = remote_by_email.get(email)
+                if remote is None:
+                    created = client.post(
+                        "/auth/signup",
+                        {
+                            "name": _as_text(record.get("name")),
+                            "email": email,
+                            "password": secrets.token_urlsafe(24),
+                            "role": "administrador" if record.get("is_admin") else "usuario",
+                        },
+                    )
+                    if isinstance(created, dict) and created.get("id") is not None:
+                        remote = created
+                        remote_by_email[email] = created
+                if remote is None or remote.get("id") is None:
+                    continue
+                record["xano_user_id"] = int(remote["id"])
+                if _as_text(remote.get("status")) != wanted_status:
+                    client.patch(f"/users/{int(remote['id'])}/status", {"status": wanted_status})
+    except Exception as exc:
+        _handle_auth_error(exc)
+        _log(
+            "falha ao sincronizar usuários do app com o Xano "
+            f"(a conta de serviço precisa ser administrador): {exc}"
+        )
+    return users
+
+
+def block_app_user(xano_user_id, token: str | None = None) -> bool:
+    """Bloqueia no Xano um usuário removido do aplicativo."""
+    if not xano_user_id or not sync_enabled(token):
+        return False
+    try:
+        with _client(token) as client:
+            client.patch(f"/users/{int(xano_user_id)}/status", {"status": "bloqueado"})
+        return True
+    except Exception as exc:
+        _handle_auth_error(exc)
+        _log(f"falha ao bloquear o usuário {xano_user_id} no Xano: {exc}")
+        return False
+
+
+def pull_app_users(token: str | None = None) -> list[dict]:
+    """Usuários do aplicativo cadastrados no Xano (somente os ativos)."""
+    if not sync_enabled(token):
+        return []
+    try:
+        with _client(token) as client:
+            remotes = _list_remote_app_users(client)
+    except Exception as exc:
+        _handle_auth_error(exc)
+        _log(f"falha ao listar usuários do app no Xano: {exc}")
+        return []
+    return [
+        {
+            "name": _as_text(item.get("name")).strip(),
+            "is_admin": _as_text(item.get("role")) == "administrador",
+            "active": True,
+            "xano_user_id": int(item["id"]),
+        }
+        for item in remotes
+        if item.get("id") is not None and _as_text(item.get("status")) == "ativo" and _as_text(item.get("name")).strip()
+    ]
 
 
 def test_persistence(token: str | None = None) -> dict[str, Any]:
@@ -1124,6 +1555,13 @@ __all__ = [
     "delete_photo",
     "fetch_visit",
     "pull_visits",
+    "pull_clients",
+    "pull_app_users",
+    "push_app_users",
+    "block_app_user",
+    "upload_visit_report",
+    "materialize_visit_media",
+    "remote_file_url",
     "sync_client",
     "sync_enabled",
     "service_account_configured",

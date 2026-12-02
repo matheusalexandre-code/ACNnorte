@@ -5,7 +5,7 @@ query "photos" verb=POST {
 
   input {
     int visit_id
-    image image
+    file image
     text caption?
     int display_order?=0
   }

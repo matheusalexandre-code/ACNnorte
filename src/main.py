@@ -206,6 +206,34 @@ def _render_sidebar(is_admin: bool):
             st.rerun()
 
 
+_XANO_BOOTSTRAP_DONE = False
+
+
+def _bootstrap_from_xano() -> None:
+    """Recupera do Xano usuários, clientes e visitas uma vez por processo.
+
+    No Streamlit Cloud o disco é apagado a cada reinício; sem isso o site
+    abriria vazio mesmo com os dados salvos no banco.
+    """
+    global _XANO_BOOTSTRAP_DONE
+    if _XANO_BOOTSTRAP_DONE:
+        return
+    _XANO_BOOTSTRAP_DONE = True
+    try:
+        from src.auth_manager import sync_users_with_xano
+        from src.storage_manager import hydrate_from_xano
+        from src.xano_sync import sync_enabled
+
+        if not sync_enabled():
+            return
+        with st.spinner("Carregando os dados salvos no servidor..."):
+            sync_users_with_xano()
+            hydrate_from_xano()
+    except Exception:
+        # O app continua funcionando com os dados locais.
+        pass
+
+
 def main():
     st.set_page_config(**PAGE_CONFIG)
 
@@ -216,6 +244,7 @@ def main():
         # Carrega o registro central de extensões (temperatura, assinaturas,
         # equipamentos, fotografias, relatórios e integração) antes das telas.
         initialize_features()
+        _bootstrap_from_xano()
     except StorageError as exc:
         st.error(str(exc))
         return

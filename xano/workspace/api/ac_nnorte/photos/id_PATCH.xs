@@ -7,7 +7,7 @@ query "photos/{id}" verb=PATCH {
     int id
     text caption?
     int display_order?
-    image image?
+    file? image
   }
 
   stack {

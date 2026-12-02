@@ -38,7 +38,11 @@ def generate_pdf_report(visit_id: str) -> str:
     if visit_id not in visits:
         return None
         
-    visit = visits[visit_id]
+    # Fotos, foto do funcionário e assinaturas podem estar só no Xano (por
+    # exemplo, depois de um reinício do servidor): baixa antes de montar o PDF.
+    from src.storage_manager import ensure_visit_media_local
+
+    visit = ensure_visit_media_local(visit_id) or visits[visit_id]
     client_id = visit.get("client_id")
     # Visitantes históricos podem referenciar uma empresa que não está mais no
     # cadastro; o nome salvo na visita preserva a identificação do registro.
@@ -618,6 +622,13 @@ def generate_pdf_report(visit_id: str) -> str:
         from src.storage_bridge import mirror_file
 
         mirror_file(pdf_path, "reports")
+    except Exception:
+        pass
+    # Guarda o PDF no Xano (visits.pdf_report_url) para não depender do disco.
+    try:
+        from src.storage_manager import attach_report_to_visit
+
+        attach_report_to_visit(visit_id, pdf_path)
     except Exception:
         pass
     return pdf_path

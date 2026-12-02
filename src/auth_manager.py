@@ -212,6 +212,74 @@ def save_users(users: dict):
         json.dump(users, file, ensure_ascii=False, indent=4)
 
 
+# ---------------------------------------------------------------------------
+# Espelho dos usuários no Xano (best-effort; o login continua local)
+# ---------------------------------------------------------------------------
+def _xano_sync_ready() -> bool:
+    try:
+        from src.xano_sync import sync_enabled
+
+        return bool(sync_enabled())
+    except Exception:
+        return False
+
+
+def _push_users_to_xano(users: dict) -> None:
+    """Envia os usuários ao Xano e grava os ids remotos, sem bloquear o app."""
+    if not _xano_sync_ready():
+        return
+    try:
+        from src.xano_sync import push_app_users
+
+        before = {k: (v or {}).get("xano_user_id") for k, v in users.items() if isinstance(v, dict)}
+        push_app_users(users)
+        after = {k: (v or {}).get("xano_user_id") for k, v in users.items() if isinstance(v, dict)}
+        if before != after:
+            save_users(users)
+    except Exception:
+        pass
+
+
+def sync_users_with_xano() -> dict:
+    """Recupera do Xano os usuários que faltam no disco e envia os locais.
+
+    Chamado uma vez na inicialização: depois de um reinício do servidor, os
+    usuários criados pelo ADM voltam a aparecer na tela de login.
+    """
+    summary = {"restored": 0, "enabled": _xano_sync_ready()}
+    if not summary["enabled"]:
+        return summary
+    users = load_users()
+    try:
+        from src.xano_sync import pull_app_users
+
+        changed = False
+        for remote in pull_app_users():
+            name = remote["name"]
+            key = _find_user_key(users, name)
+            if key is None:
+                users[name] = {
+                    "name": name,
+                    "user_id": _make_user_id(name, users),
+                    "password": _random_unusable_password(),
+                    "active": True,
+                    "is_admin": bool(remote.get("is_admin")),
+                    "created_at": _now(),
+                    "xano_user_id": remote.get("xano_user_id"),
+                }
+                summary["restored"] += 1
+                changed = True
+            elif not users[key].get("xano_user_id"):
+                users[key]["xano_user_id"] = remote.get("xano_user_id")
+                changed = True
+        if changed:
+            save_users(users)
+    except Exception:
+        pass
+    _push_users_to_xano(users)
+    return summary
+
+
 def _public_user(key: str, record: dict) -> dict:
     return {
         "key": key,
@@ -308,6 +376,7 @@ def add_user(username: str, password: str | None = None, is_admin: bool = False)
         "created_at": _now(),
     }
     save_users(users)
+    _push_users_to_xano(users)
     return True, "Usuário cadastrado com sucesso."
 
 
@@ -365,6 +434,7 @@ def toggle_user_status(username: str):
         return False, "Não é permitido desativar o último administrador ativo."
     users[key]["active"] = not current
     save_users(users)
+    _push_users_to_xano(users)
     status_text = "ativado" if not current else "desativado"
     return True, f"Usuário {status_text} com sucesso."
 
@@ -382,8 +452,15 @@ def delete_user(username: str):
         and _active_admin_count(users) <= 1
     ):
         return False, "Não é permitido excluir o último administrador ativo."
-    del users[key]
+    removed = users.pop(key)
     save_users(users)
+    if _xano_sync_ready() and isinstance(removed, dict) and removed.get("xano_user_id"):
+        try:
+            from src.xano_sync import block_app_user
+
+            block_app_user(removed.get("xano_user_id"))
+        except Exception:
+            pass
     return True, "Usuário removido com sucesso."
 
 

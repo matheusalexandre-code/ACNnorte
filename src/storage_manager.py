@@ -82,6 +82,130 @@ def _try_xano_sync_visit(visit: dict, visits: dict = None) -> dict:
     return visit
 
 
+def ensure_visit_media_local(visit_id: str) -> dict:
+    """Garante no disco os arquivos da visita (baixando do Xano se faltarem).
+
+    Usado antes de gerar o PDF e ao recuperar dados depois de um reinício do
+    servidor, quando as pastas locais estão vazias mas os arquivos estão no Xano.
+    """
+    visits = load_visits()
+    visit = visits.get(visit_id)
+    if not isinstance(visit, dict):
+        return {}
+    try:
+        from src.xano_sync import materialize_visit_media
+
+        if materialize_visit_media(visit, PHOTOS_DIR, get_worker_photos_dir(), get_signatures_dir()):
+            visits[visit_id] = visit
+            save_visits(visits)
+    except Exception:
+        pass
+    return visit
+
+
+def attach_report_to_visit(visit_id: str, pdf_path: str) -> dict | None:
+    """Envia o PDF gerado para o Xano e guarda a referência na visita."""
+    try:
+        from src.xano_sync import sync_enabled, upload_visit_report
+
+        if not sync_enabled():
+            return None
+        visits = load_visits()
+        visit = visits.get(visit_id)
+        if not isinstance(visit, dict):
+            return None
+        info = upload_visit_report(visit, pdf_path)
+        if info:
+            visit["pdf_report"] = info
+            visits[visit_id] = visit
+            save_visits(visits)
+        return info
+    except Exception:
+        return None
+
+
+def hydrate_from_xano() -> dict:
+    """Recupera do Xano os clientes e as visitas que não existem no disco.
+
+    No Streamlit Cloud os arquivos locais são apagados a cada reinício; esta
+    função recompõe o armazenamento local a partir do Xano sem duplicar
+    registros e sem reenviar nada. Também baixa as fotos, a foto do
+    funcionário e as assinaturas. Devolve um resumo do que foi recuperado.
+    """
+    summary = {"clients": 0, "visits": 0, "media": 0, "enabled": False}
+    try:
+        from src.xano_sync import materialize_visit_media, pull_clients, pull_visits, sync_enabled
+    except Exception:
+        return summary
+    if not sync_enabled():
+        return summary
+    summary["enabled"] = True
+
+    def _cnpj_key(value) -> str:
+        return "".join(ch for ch in str(value or "") if ch.isdigit())
+
+    clients = load_clients()
+    by_xano = {
+        int(c["xano_id"]): cid for cid, c in clients.items()
+        if isinstance(c, dict) and str(c.get("xano_id") or "").isdigit()
+    }
+    by_cnpj = {
+        _cnpj_key(c.get("cnpj")): cid for cid, c in clients.items()
+        if isinstance(c, dict) and _cnpj_key(c.get("cnpj"))
+    }
+    clients_changed = False
+    for remote in pull_clients():
+        rid = int(remote["xano_id"])
+        if rid in by_xano:
+            continue
+        existing = by_cnpj.get(_cnpj_key(remote.get("cnpj"))) if _cnpj_key(remote.get("cnpj")) else None
+        if existing:
+            clients[existing]["xano_id"] = rid
+            by_xano[rid] = existing
+            clients_changed = True
+            continue
+        clients[remote["id"]] = remote
+        by_xano[rid] = remote["id"]
+        summary["clients"] += 1
+        clients_changed = True
+    if clients_changed:
+        save_clients(clients)
+
+    visits = load_visits()
+    known_xano = {
+        int(v["xano_id"]) for v in visits.values()
+        if isinstance(v, dict) and str(v.get("xano_id") or "").isdigit()
+    }
+    visits_changed = False
+    for remote_visit in pull_visits():
+        xano_id = remote_visit.get("xano_id")
+        if xano_id is None or int(xano_id) in known_xano:
+            continue
+        local_id = str(remote_visit.get("id") or f"xano_{xano_id}")
+        if local_id in visits:
+            continue
+        # O id de cliente salvo na visita pode ser de um armazenamento antigo.
+        if remote_visit.get("client_id") not in clients:
+            mapped = by_xano.get(int(remote_visit.get("xano_client_id") or 0))
+            if mapped:
+                remote_visit["client_id"] = mapped
+        client = clients.get(remote_visit.get("client_id")) or {}
+        if client and not remote_visit.get("client_name"):
+            remote_visit["client_name"] = client.get("name", "")
+        try:
+            if materialize_visit_media(remote_visit, PHOTOS_DIR, get_worker_photos_dir(), get_signatures_dir()):
+                summary["media"] += 1
+        except Exception:
+            pass
+        visits[local_id] = remote_visit
+        known_xano.add(int(xano_id))
+        summary["visits"] += 1
+        visits_changed = True
+    if visits_changed:
+        save_visits(visits)
+    return summary
+
+
 def _try_xano_delete_client(client: dict) -> None:
     """Desativa o cliente no Xano (best-effort), sem afetar a gravação local."""
     try:
@@ -1031,6 +1155,8 @@ def save_visit_signature(
 
     if changed:
         visit["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # Envia a assinatura (imagem) e o nome ao Xano.
+        visits[visit_id] = _try_xano_sync_visit(visit)
         try:
             save_visits(visits)
         except StorageError as exc:
