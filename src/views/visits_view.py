@@ -17,7 +17,7 @@ from src.checklist_sst import (
     sst_observation_widget_key,
     sst_widget_key,
 )
-from src.equipment_catalog import equipment_grouped, equipment_label
+from src.equipment_catalog import equipment_grouped, equipment_label, is_manual_code
 from src.features.visit_enhancements.integration import (
     render_visit_enhancements_panel,
 )
@@ -49,6 +49,7 @@ from src.storage_manager import (
     missing_signatures,
     remove_worker_photo,
     save_visit_equipment,
+    add_manual_equipment,
     save_visit_signature,
     save_visit_weather,
     save_worker_photo,
@@ -1405,10 +1406,79 @@ def _save_measurement_time(visit_id: str, code: str, widget_key: str):
         st.session_state["_equipment_error"] = message
 
 
+MANUAL_BRAND_OPTIONS = ["Chrompack", "Instrutherm", "Outro"]
+
+
+def _add_manual_equipment_from_widgets(visit_id: str):
+    number_key = f"manual_equip_number_{visit_id}"
+    brand_key = f"manual_equip_brand_{visit_id}"
+    number = str(st.session_state.get(number_key, "") or "")
+    brand = str(st.session_state.get(brand_key, "") or "Outro")
+    success, message = add_manual_equipment(visit_id, number, brand)
+    if success:
+        record_sync()
+        st.session_state[number_key] = ""
+        st.session_state["_equipment_success"] = message
+    else:
+        st.session_state["_equipment_error"] = message
+
+
+def _render_manual_equipment(visit_id: str, selected: list[dict]):
+    """Campo em branco para o técnico digitar um equipamento fora da lista."""
+    st.markdown("**Outro equipamento** (digite o número)")
+    number_col, brand_col, button_col = st.columns([2, 2, 1], vertical_alignment="bottom")
+    with number_col:
+        st.text_input(
+            "Número do equipamento",
+            key=f"manual_equip_number_{visit_id}",
+            placeholder="Ex.: 4120",
+            max_chars=40,
+        )
+    with brand_col:
+        st.selectbox(
+            "Marca",
+            MANUAL_BRAND_OPTIONS,
+            index=len(MANUAL_BRAND_OPTIONS) - 1,
+            key=f"manual_equip_brand_{visit_id}",
+        )
+    with button_col:
+        st.button(
+            "➕ Adicionar",
+            key=f"manual_equip_add_{visit_id}",
+            width="stretch",
+            on_click=_add_manual_equipment_from_widgets,
+            args=(visit_id,),
+        )
+
+    manual_items = [item for item in selected if is_manual_code(item.get("codigo"))]
+    if manual_items:
+        st.caption("Equipamentos digitados nesta visita (toque para remover):")
+        columns_per_row = 3
+        for start in range(0, len(manual_items), columns_per_row):
+            row = manual_items[start : start + columns_per_row]
+            columns = st.columns(len(row))
+            for column, item in zip(columns, row):
+                code = str(item.get("codigo"))
+                with column:
+                    st.button(
+                        f"{equipment_label(item)} ✕",
+                        key=f"equipment_{visit_id}_{code}",
+                        type="primary",
+                        width="stretch",
+                        on_click=_toggle_equipment,
+                        args=(visit_id, code),
+                        help="Remover este equipamento da visita",
+                    )
+
+    success = st.session_state.pop("_equipment_success", None)
+    if success:
+        st.success(success)
+
+
 def _render_equipamentos_step(visit_id: str, visit: dict):
     render_section_title(
         "Equipamentos utilizados",
-        "Selecione os equipamentos utilizados na visita (catálogo existente). O equipamento 3440 está disponível conforme o cadastro.",
+        "Selecione os equipamentos utilizados na visita. Se o equipamento não estiver na lista, digite o número em \"Outro equipamento\".",
         "🧰",
     )
 
@@ -1438,6 +1508,8 @@ def _render_equipamentos_step(visit_id: str, visit: dict):
                                 args=(visit_id, code),
                                 help=equipment_label(item),
                             )
+
+        _render_manual_equipment(visit_id, selected)
 
     measurements = {str(m.get("equipment_code")): m for m in get_visit_measurements(visit)}
 

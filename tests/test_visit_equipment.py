@@ -199,3 +199,105 @@ def test_save_equipment_returns_error_for_unknown_visit(isolated_storage):
     )
     assert ok is False
     assert "não encontrada" in message.lower()
+
+
+# ---------------------------------------------------------------------------
+# Equipamento digitado manualmente ("Outro equipamento")
+# ---------------------------------------------------------------------------
+def test_catalog_keeps_all_fixed_options_after_manual_support():
+    """O campo em branco não remove nem altera os equipamentos já cadastrados."""
+    from src.equipment_catalog import manual_equipment
+
+    manual_equipment("4120", "Chrompack")
+    codes = [item["codigo"] for item in equipment_catalog()]
+    assert codes == [
+        "CHR-2386",
+        "CHR-3440",
+        "CHR-2319",
+        "CHR-3558",
+        "CHR-5981",
+        "INS-DOS-100X",
+    ]
+
+
+def test_manual_equipment_builds_stable_code():
+    from src.equipment_catalog import is_manual_code, manual_equipment
+
+    item = manual_equipment("  4120 ", "Chrompack")
+    assert item["codigo"] == "MAN-CHROMPACK-4120"
+    assert item["identificacao"] == "4120"
+    assert item["marca"] == "Chrompack"
+    assert item["categoria"] == DEFAULT_CATEGORY
+    assert is_manual_code(item["codigo"])
+    assert manual_equipment("4120", "")["marca"] == "Outro"
+
+
+@pytest.mark.parametrize("value", ["", "   ", None, "9" * 41])
+def test_manual_equipment_rejects_invalid_numbers(value):
+    from src.equipment_catalog import manual_equipment
+
+    with pytest.raises(ValueError):
+        manual_equipment(value, "Outro")
+
+
+def test_add_manual_equipment_keeps_catalog_selection(isolated_storage):
+    visit_id = _create_visit(isolated_storage)
+    isolated_storage.save_visit_equipment(visit_id, ["CHR-3440"])
+
+    ok, message = isolated_storage.add_manual_equipment(visit_id, "4120", "Chrompack")
+    assert ok, message
+
+    visit = isolated_storage.load_visits()[visit_id]
+    codes = [item["codigo"] for item in isolated_storage.get_visit_equipment(visit)]
+    assert codes == ["CHR-3440", "MAN-CHROMPACK-4120"]
+    measurements = isolated_storage.get_visit_measurements(visit)
+    assert {m["equipment_code"] for m in measurements} == {"CHR-3440", "MAN-CHROMPACK-4120"}
+    assert isolated_storage.missing_equipment(visit) == []
+
+
+def test_add_manual_equipment_rejects_duplicates_and_blank(isolated_storage):
+    visit_id = _create_visit(isolated_storage)
+    assert isolated_storage.add_manual_equipment(visit_id, "4120", "Outro")[0]
+
+    ok, message = isolated_storage.add_manual_equipment(visit_id, "4120", "Outro")
+    assert ok is False
+    assert "já foi adicionado" in message
+
+    ok, message = isolated_storage.add_manual_equipment(visit_id, "  ", "Outro")
+    assert ok is False
+    assert "Digite o número" in message
+
+
+def test_manual_equipment_survives_toggle_by_code(isolated_storage):
+    """Selecionar/remover pelo botão (só com códigos) mantém o equipamento digitado."""
+    visit_id = _create_visit(isolated_storage)
+    isolated_storage.add_manual_equipment(visit_id, "4120", "Chrompack")
+
+    ok, _ = isolated_storage.save_visit_equipment(
+        visit_id, ["MAN-CHROMPACK-4120", "CHR-2386"]
+    )
+    assert ok
+    visit = isolated_storage.load_visits()[visit_id]
+    manual = [
+        item for item in isolated_storage.get_visit_equipment(visit)
+        if item["codigo"] == "MAN-CHROMPACK-4120"
+    ]
+    assert manual and manual[0]["identificacao"] == "4120"
+
+    ok, _ = isolated_storage.save_visit_equipment(visit_id, ["CHR-2386"])
+    assert ok
+    visit = isolated_storage.load_visits()[visit_id]
+    assert [item["codigo"] for item in isolated_storage.get_visit_equipment(visit)] == ["CHR-2386"]
+
+
+def test_manual_measurement_time_updates_record(isolated_storage):
+    visit_id = _create_visit(isolated_storage)
+    isolated_storage.add_manual_equipment(visit_id, "4120", "Chrompack")
+
+    ok, _ = isolated_storage.update_visit_measurement(
+        visit_id, "MAN-CHROMPACK-4120", horario="09:15"
+    )
+    assert ok
+    visit = isolated_storage.load_visits()[visit_id]
+    labels = isolated_storage.visit_measurement_labels(visit)
+    assert "09:15 — Chrompack 4120" in labels

@@ -108,6 +108,8 @@ from src.equipment_catalog import (
     DEFAULT_CATEGORY,
     equipment_by_code,
     equipment_label,
+    is_manual_code,
+    manual_equipment,
     normalize_equipment_codes,
 )
 
@@ -724,19 +726,52 @@ def save_visit_equipment(visit_id: str, codes) -> tuple[bool, str]:
     if visit_id not in visits:
         return False, "Visita não encontrada."
 
+    visit = visits[visit_id]
+    # Equipamentos digitados manualmente já gravados na visita, para que a
+    # seleção possa ser refeita apenas pelos códigos (ex.: ao clicar no botão).
+    stored_manual = {
+        str(item.get("codigo")): item
+        for item in get_visit_equipment(visit)
+        if is_manual_code(item.get("codigo"))
+    }
+
     raw_codes = []
+    manual_items: list[dict] = []
+    seen_manual: set[str] = set()
     for code in codes or []:
         if isinstance(code, dict):
-            raw_codes.append(code.get("codigo"))
+            code_value = str(code.get("codigo") or "").strip()
+            if is_manual_code(code_value) or code.get("manual"):
+                try:
+                    item = manual_equipment(code.get("identificacao"), code.get("marca"))
+                except ValueError as exc:
+                    return False, str(exc)
+                if item["codigo"] not in seen_manual:
+                    manual_items.append(item)
+                    seen_manual.add(item["codigo"])
+                continue
+            raw_codes.append(code_value)
+        elif is_manual_code(code):
+            stored = stored_manual.get(str(code))
+            if stored is None:
+                return False, f"Equipamento não encontrado na visita: {code}."
+            item = {
+                key: stored.get(key)
+                for key in ("codigo", "categoria", "marca", "modelo", "identificacao")
+            }
+            item["modelo"] = str(item.get("modelo") or "")
+            item["manual"] = True
+            if item["codigo"] not in seen_manual:
+                manual_items.append(item)
+                seen_manual.add(item["codigo"])
         else:
             raw_codes.append(code)
 
     try:
-        selected_items = normalize_equipment_codes(raw_codes)
+        selected_items = normalize_equipment_codes(raw_codes) + manual_items
     except ValueError as exc:
         return False, str(exc)
 
-    visit = visits[visit_id]
     equipment = _ensure_equipment(visit)
     measurements = _ensure_measurements(visit)
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -793,6 +828,32 @@ def save_visit_equipment(visit_id: str, codes) -> tuple[bool, str]:
     except StorageError as exc:
         return False, str(exc)
     return True, "Equipamentos da visita atualizados com sucesso."
+
+
+def add_manual_equipment(visit_id: str, identificacao, marca: str = "Outro") -> tuple[bool, str]:
+    """Adiciona à visita um equipamento digitado pelo técnico.
+
+    Mantém todos os equipamentos já selecionados e cria a medição vinculada,
+    como acontece com os equipamentos do catálogo.
+    """
+    visits = load_visits()
+    if visit_id not in visits:
+        return False, "Visita não encontrada."
+    try:
+        item = manual_equipment(identificacao, marca)
+    except ValueError as exc:
+        return False, str(exc)
+
+    current = get_visit_equipment(visits[visit_id])
+    if any(str(existing.get("codigo")) == item["codigo"] for existing in current):
+        return False, f"O equipamento {equipment_label(item)} já foi adicionado nesta visita."
+
+    selection = [str(existing.get("codigo")) for existing in current if existing.get("codigo")]
+    selection.append(item)
+    ok, message = save_visit_equipment(visit_id, selection)
+    if ok:
+        return True, f"Equipamento {equipment_label(item)} adicionado."
+    return False, message
 
 
 def visit_equipment_labels(visit: dict) -> list[str]:

@@ -11,9 +11,15 @@ ou suposições.
 
 from __future__ import annotations
 
+import re
 from typing import Iterable
 
 DEFAULT_CATEGORY = "Dosimetria de Ruído"
+
+# Equipamentos digitados pelo técnico em campo (fora do catálogo fixo).
+MANUAL_CODE_PREFIX = "MAN-"
+MANUAL_DEFAULT_BRAND = "Outro"
+MANUAL_IDENTIFICATION_MAX_LENGTH = 40
 
 # Estrutura configurável: categoria -> marca -> lista de equipamentos.
 # Cada equipamento possui um ``codigo`` interno estável e a ``identificacao``
@@ -80,6 +86,41 @@ def equipment_label(item: dict) -> str:
     if brand and identification:
         return f"{brand} · {identification}"
     return identification or brand or "Equipamento"
+
+
+def is_manual_code(code) -> bool:
+    """Indica se o código pertence a um equipamento digitado manualmente."""
+    return str(code or "").startswith(MANUAL_CODE_PREFIX)
+
+
+def manual_equipment(identificacao, marca: str = MANUAL_DEFAULT_BRAND) -> dict:
+    """Monta o registro de um equipamento digitado pelo técnico.
+
+    O código interno é derivado da marca e da identificação (por exemplo,
+    ``MAN-CHROMPACK-4120``), de modo que o mesmo equipamento digitado duas
+    vezes na mesma visita não seja duplicado. Levanta :class:`ValueError`
+    quando a identificação está vazia ou é longa demais.
+    """
+    identification = " ".join(str(identificacao or "").split())
+    if not identification:
+        raise ValueError("Digite o número do equipamento.")
+    if len(identification) > MANUAL_IDENTIFICATION_MAX_LENGTH:
+        raise ValueError(
+            f"O número do equipamento deve ter até {MANUAL_IDENTIFICATION_MAX_LENGTH} caracteres."
+        )
+    brand = " ".join(str(marca or "").split()) or MANUAL_DEFAULT_BRAND
+
+    def _slug(text: str) -> str:
+        return re.sub(r"[^A-Z0-9]+", "-", text.upper()).strip("-")
+
+    return {
+        "codigo": f"{MANUAL_CODE_PREFIX}{_slug(brand)}-{_slug(identification)}",
+        "categoria": DEFAULT_CATEGORY,
+        "marca": brand,
+        "modelo": "",
+        "identificacao": identification,
+        "manual": True,
+    }
 
 
 def normalize_equipment_codes(codes: Iterable[str]) -> list[dict]:
