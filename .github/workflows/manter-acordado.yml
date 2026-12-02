@@ -2,7 +2,7 @@ name: Manter app acordado
 
 on:
   schedule:
-    - cron: "0 */6 * * *"   # a cada 6 horas (horário UTC)
+    - cron: "17 * * * *"   # a cada 6 horas (horário UTC)
   workflow_dispatch:         # permite rodar manualmente pela aba Actions
 
 jobs:
