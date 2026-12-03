@@ -154,7 +154,7 @@ def render_reports_view():
                 )
 
                 if st.button("🚀 Gerar relatório PDF", key="generate_pdf", type="primary", width="stretch"):
-                    with st.spinner("Gerando relatório..."):
+                    with st.spinner("Gerando o PDF e enviando ao servidor..."):
                         try:
                             pdf_download = generate_visit_pdf_download(selected_v_id)
                         except Exception:
@@ -163,6 +163,18 @@ def render_reports_view():
                     if pdf_download:
                         st.session_state["pdf_download"] = pdf_download
                         st.toast("Relatório PDF gerado com sucesso!")
+                        try:
+                            from src import sync_queue
+                            from src.xano_sync import sync_enabled
+
+                            if sync_enabled() and sync_queue.pending_for_visit(selected_v_id):
+                                st.warning(
+                                    "O PDF foi gerado neste aparelho. O envio ao "
+                                    "servidor ficou pendente e será retomado quando "
+                                    "houver internet."
+                                )
+                        except Exception:
+                            pass
                     else:
                         st.session_state.pop("pdf_download", None)
                         st.error("Não foi possível gerar o relatório agora. Tente novamente.")

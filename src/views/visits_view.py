@@ -81,6 +81,7 @@ from src.ui_components import (
     render_acnnorte_logo,
     render_empty_state,
     render_section_title,
+    render_sync_indicator,
     set_flash,
     set_pending_state,
     status_badge,
@@ -2008,7 +2009,20 @@ def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
                 st.session_state.pop("finalize_pending", None)
                 if success:
                     st.session_state["draft_loaded_vid"] = None
-                    set_flash("Visita finalizada com sucesso! Pronta para geração de relatório.")
+                    try:
+                        from src import sync_queue
+
+                        pending = sync_queue.pending_for_visit(visit_id)
+                    except Exception:
+                        pending = 0
+                    if pending:
+                        set_flash(
+                            "Visita finalizada neste aparelho. O envio ao servidor "
+                            "ficou pendente e será retomado quando houver internet.",
+                            "warning",
+                        )
+                    else:
+                        set_flash("Visita finalizada com sucesso! Pronta para geração de relatório.")
                     st.rerun()
                 else:
                     st.error("Não foi possível finalizar a visita. Tente novamente.")
@@ -2253,6 +2267,7 @@ def _render_fill_tab(visits: dict):
     )
     _render_progress(selected_id, draft, step)
     _render_step_navigation(selected_id, draft, step)
+    render_sync_indicator(selected_id)
     st.markdown("---")
 
     if step == FILL_STEP_IDENTIFICACAO:

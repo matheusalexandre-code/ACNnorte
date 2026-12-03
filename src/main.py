@@ -1,5 +1,7 @@
 import html
 import sys
+import threading
+import time
 from pathlib import Path
 
 # Os módulos usam imports absolutos ``src.*``. Quando a aplicação é iniciada por
@@ -34,6 +36,7 @@ from src.ui_components import (
     apply_pending_state,
     navigate_to,
     render_acnnorte_logo,
+    render_bootstrap_indicator,
     render_flash,
     render_sidebar_toggle,
     render_sync_indicator,
@@ -197,41 +200,126 @@ def _render_sidebar(is_admin: bool):
         _render_xano_smoke_test()
         render_sync_indicator()
 
-        if st.button("🚪 Sair", key="logout", width="stretch"):
-            # Encerra a identificação, o perfil e os resíduos da sessão; o
-            # próximo acesso volta à tela de login.
+        def _clear_session():
             for key in SESSION_KEYS:
                 st.session_state.pop(key, None)
             st.session_state["current_page"] = PAGE_DASHBOARD
-            st.rerun()
+
+        try:
+            from src import sync_queue
+
+            pending = sync_queue.pending_count()
+        except Exception:
+            pending = 0
+        if pending == 0:
+            st.session_state.pop("logout_confirm_pending", None)
+        if st.button("🚪 Sair", key="logout", width="stretch"):
+            if pending:
+                st.session_state["logout_confirm_pending"] = True
+                st.rerun()
+            else:
+                _clear_session()
+                st.rerun()
+
+        if st.session_state.get("logout_confirm_pending"):
+            st.warning(
+                f"Há {pending} alteração(ões) aguardando envio ao servidor. "
+                "Se sair agora, o app precisará ser aberto novamente para concluir."
+            )
+            confirm_col, cancel_col = st.columns(2)
+            if confirm_col.button(
+                "Sair mesmo assim",
+                key="logout_confirm",
+                width="stretch",
+            ):
+                st.session_state.pop("logout_confirm_pending", None)
+                _clear_session()
+                st.rerun()
+            if cancel_col.button(
+                "Ficar no app",
+                key="logout_cancel",
+                width="stretch",
+            ):
+                st.session_state.pop("logout_confirm_pending", None)
+                st.rerun()
 
 
-_XANO_BOOTSTRAP_DONE = False
+_XANO_BOOTSTRAP_LOCK = threading.Lock()
+_XANO_BOOTSTRAP_THREAD: threading.Thread | None = None
+_XANO_BOOTSTRAP_STATE = "idle"
+_XANO_BOOTSTRAP_ERROR = ""
+_XANO_BOOTSTRAP_NEXT_ATTEMPT = 0.0
 
 
-def _bootstrap_from_xano() -> None:
-    """Recupera do Xano usuários, clientes e visitas uma vez por processo.
+def bootstrap_status() -> dict:
+    with _XANO_BOOTSTRAP_LOCK:
+        return {
+            "state": _XANO_BOOTSTRAP_STATE,
+            "error": _XANO_BOOTSTRAP_ERROR,
+        }
 
-    No Streamlit Cloud o disco é apagado a cada reinício; sem isso o site
-    abriria vazio mesmo com os dados salvos no banco.
-    """
-    global _XANO_BOOTSTRAP_DONE
-    if _XANO_BOOTSTRAP_DONE:
-        return
-    _XANO_BOOTSTRAP_DONE = True
+
+def _bootstrap_worker() -> None:
+    """Envia pendências e só depois recupera dados do Xano (em segundo plano)."""
+    global _XANO_BOOTSTRAP_STATE, _XANO_BOOTSTRAP_ERROR, _XANO_BOOTSTRAP_NEXT_ATTEMPT
+
+    def _set(state: str, error: str = "", retry_after: float = 0.0) -> None:
+        global _XANO_BOOTSTRAP_STATE, _XANO_BOOTSTRAP_ERROR, _XANO_BOOTSTRAP_NEXT_ATTEMPT
+        with _XANO_BOOTSTRAP_LOCK:
+            _XANO_BOOTSTRAP_STATE = state
+            _XANO_BOOTSTRAP_ERROR = error
+            _XANO_BOOTSTRAP_NEXT_ATTEMPT = time.time() + retry_after
+
     try:
+        from src import sync_queue
         from src.auth_manager import sync_users_with_xano
         from src.storage_manager import hydrate_from_xano
         from src.xano_sync import sync_enabled
 
         if not sync_enabled():
+            _set("skipped")
             return
-        with st.spinner("Carregando os dados salvos no servidor..."):
-            sync_users_with_xano()
-            hydrate_from_xano()
-    except Exception:
-        # O app continua funcionando com os dados locais.
-        pass
+
+        # Nunca recupere por cima de alteração local ainda não confirmada.
+        if sync_queue.pending_count() > 0:
+            if not sync_queue.flush_all(timeout=30):
+                _set("pending", retry_after=60)
+                return
+
+        sync_users_with_xano()
+        hydrate_from_xano()
+        _set("done")
+    except Exception as exc:
+        _set("error", str(exc), retry_after=120)
+
+
+def _bootstrap_from_xano() -> None:
+    """Inicia uma única recuperação do Xano por processo, sem bloquear a tela."""
+    global _XANO_BOOTSTRAP_THREAD, _XANO_BOOTSTRAP_STATE
+
+    with _XANO_BOOTSTRAP_LOCK:
+        if _XANO_BOOTSTRAP_STATE in ("running", "done", "skipped"):
+            return
+        if _XANO_BOOTSTRAP_STATE in ("pending", "error") and time.time() < _XANO_BOOTSTRAP_NEXT_ATTEMPT:
+            return
+        try:
+            from src import sync_queue
+            from src.xano_sync import sync_enabled
+
+            if not sync_enabled():
+                _XANO_BOOTSTRAP_STATE = "skipped"
+                return
+            if sync_queue.pending_count() > 0 and time.time() < _XANO_BOOTSTRAP_NEXT_ATTEMPT:
+                return
+        except Exception:
+            return
+        _XANO_BOOTSTRAP_STATE = "running"
+        _XANO_BOOTSTRAP_THREAD = threading.Thread(
+            target=_bootstrap_worker,
+            name="acn-bootstrap-xano",
+            daemon=True,
+        )
+        _XANO_BOOTSTRAP_THREAD.start()
 
 
 def main():
@@ -263,6 +351,7 @@ def main():
     if not st.session_state.get("authenticated", False):
         # A tela de login não tem sidebar; o botão de menu só faz sentido
         # depois da autenticação.
+        render_bootstrap_indicator()
         render_login_view()
         return
 

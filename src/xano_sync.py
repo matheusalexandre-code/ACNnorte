@@ -22,12 +22,14 @@ token, o armazenamento local continua funcional.
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from typing import Any, Callable, Iterable, Mapping
 
@@ -77,6 +79,15 @@ def _log(message: str) -> None:
         print(f"[xano_sync] {message}")
     except Exception:
         pass
+
+
+def _payload_hash(payload: Any) -> str:
+    """Hash estável do conteúdo enviado, usado para evitar PATCH repetido."""
+    try:
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str)
+    except Exception:
+        raw = repr(payload)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def _session_token() -> str:
@@ -305,6 +316,24 @@ def _pack_observations(observations: Any, ext: Mapping[str, Any]) -> str:
     return _json_dumps(payload)
 
 
+def _visit_payload_hash(payload: Mapping[str, Any]) -> str:
+    """Hash do payload da visita, ignorando apenas metadados voláteis."""
+    clone = copy.deepcopy(dict(payload))
+    text, ext = _unpack_observations(clone.get("general_observations"))
+    if ext:
+        ext.pop("local_updated_at", None)
+        ext.pop("synced_at", None)
+        photos = ext.get("photos")
+        if isinstance(photos, list):
+            for photo in photos:
+                if isinstance(photo, dict):
+                    # O id remoto da foto muda durante o próprio envio e não
+                    # representa edição do técnico.
+                    photo.pop("xano_id", None)
+        clone["general_observations"] = _pack_observations(text, ext)
+    return _payload_hash(clone)
+
+
 def _unpack_observations(value: Any) -> tuple[str, dict[str, Any]]:
     parsed = _safe_json_loads(value)
     if isinstance(parsed, dict) and EXT_KEY in parsed:
@@ -391,7 +420,8 @@ def _build_ext_payload(visit: Mapping[str, Any]) -> dict[str, Any]:
         "observations": _as_text(visit.get("observations")),
         "photos": photos_meta,
         "local_updated_at": _as_text(visit.get("updated_at")),
-        "synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        # Determinístico: o hash não pode mudar apenas porque o envio ocorreu.
+        "synced_at": _as_text(visit.get("updated_at")),
     }
     return ext
 
@@ -498,8 +528,19 @@ def find_remote_client(client: XanoClient, local: Mapping[str, Any]) -> dict | N
     return None
 
 
-def sync_client(local_client: dict, client: XanoClient | None = None, token: str | None = None) -> dict:
-    """Cria/atualiza o cliente no Xano e devolve o registro local atualizado."""
+def sync_client(
+    local_client: dict,
+    client: XanoClient | None = None,
+    token: str | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> dict:
+    """Cria/atualiza o cliente no Xano e devolve o registro local atualizado.
+
+    Quando o cliente já tem ``xano_id`` e o payload não mudou, nem GET nem
+    PATCH são feitos. Com payload alterado, o PATCH é direto; só recria se o
+    registro remoto responder 404.
+    """
     owns = client is None
     if owns:
         if not sync_enabled(token):
@@ -508,19 +549,40 @@ def sync_client(local_client: dict, client: XanoClient | None = None, token: str
     assert client is not None
     try:
         payload = _client_payload(local_client)
-        existing = find_remote_client(client, local_client)
-        if existing and existing.get("id") is not None:
-            remote = client.patch(f"/clients/{int(existing['id'])}", payload)
-            if isinstance(remote, dict) and isinstance(remote.get("client"), dict):
-                remote = remote["client"]
+        payload_hash = _payload_hash(payload)
+        xano_id = local_client.get("xano_id")
+        if xano_id and local_client.get("xano_payload_hash") == payload_hash:
+            local_client["xano_id"] = int(xano_id)
+            return local_client
+
+        if xano_id:
+            try:
+                remote = client.patch(f"/clients/{int(xano_id)}", payload)
+            except XanoError as exc:
+                if exc.status_code != 404:
+                    raise
+                remote = client.post("/clients", payload)
         else:
-            remote = client.post("/clients", payload)
+            existing = find_remote_client(client, local_client)
+            if existing and existing.get("id") is not None:
+                remote = client.patch(f"/clients/{int(existing['id'])}", payload)
+            else:
+                remote = client.post("/clients", payload)
+
+        if isinstance(remote, dict) and isinstance(remote.get("client"), dict):
+            remote = remote["client"]
         if isinstance(remote, dict) and remote.get("id") is not None:
             local_client["xano_id"] = int(remote["id"])
             local_client["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            local_client["xano_payload_hash"] = payload_hash
+            return local_client
+        if raise_on_error:
+            raise RuntimeError("cliente sem id devolvido pelo Xano")
     except Exception as exc:
         _handle_auth_error(exc)
         _log(f"falha ao sincronizar cliente {local_client.get('id')}: {exc}")
+        if raise_on_error:
+            raise
     finally:
         if owns:
             try:
@@ -530,8 +592,13 @@ def sync_client(local_client: dict, client: XanoClient | None = None, token: str
     return local_client
 
 
-def delete_client(local_client: Mapping[str, Any], client: XanoClient | None = None,
-                  token: str | None = None) -> bool:
+def delete_client(
+    local_client: Mapping[str, Any],
+    client: XanoClient | None = None,
+    token: str | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> bool:
     """Desativa o cliente no Xano (exclusão lógica), sem duplicar registros."""
     owns = client is None
     if owns:
@@ -547,8 +614,16 @@ def delete_client(local_client: Mapping[str, Any], client: XanoClient | None = N
         if xano_id:
             client.delete(f"/clients/{int(xano_id)}")
             return True
+    except XanoError as exc:
+        if exc.status_code == 404:
+            return True
+        _log(f"falha ao desativar cliente {local_client.get('id')}: {exc}")
+        if raise_on_error:
+            raise
     except Exception as exc:
         _log(f"falha ao desativar cliente {local_client.get('id')}: {exc}")
+        if raise_on_error:
+            raise
     finally:
         if owns:
             try:
@@ -607,9 +682,20 @@ def _finalize_visit_remote(client: XanoClient, xano_visit_id: int) -> bool:
         return False
 
 
-def sync_visit(local_visit: dict, client: XanoClient | None = None, token: str | None = None,
-               local_clients: dict | None = None) -> dict:
-    """Cria/atualiza a visita no Xano (dados e metadados) sem duplicar registros."""
+def sync_visit(
+    local_visit: dict,
+    client: XanoClient | None = None,
+    token: str | None = None,
+    local_clients: dict | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> dict:
+    """Cria/atualiza a visita no Xano sem duplicar registros.
+
+    Com ``xano_id`` já conhecido, o PATCH é direto e só acontece quando o hash
+    do payload mudou. Se o PATCH responder 404, a visita é recriada. O GET
+    prévio deixou de ser necessário no caminho normal.
+    """
     owns = client is None
     if owns:
         if not sync_enabled(token):
@@ -617,16 +703,22 @@ def sync_visit(local_visit: dict, client: XanoClient | None = None, token: str |
         client = _client(token)
     assert client is not None
     try:
-        # Garante cliente vinculado no Xano.
         client_id_local = _as_text(local_visit.get("client_id"))
-        if local_clients is not None and client_id_local in local_clients:
-            local_clients[client_id_local] = sync_client(local_clients[client_id_local], client=client)
-            xano_client_id = local_clients[client_id_local].get("xano_id")
-        else:
-            xano_client_id = local_visit.get("xano_client_id")
+        xano_client_id = local_visit.get("xano_client_id")
+        xano_visit_id = local_visit.get("xano_id")
 
-        if not xano_client_id:
-            # Tenta resolver pelo nome salvo na visita.
+        # Cliente próprio já tem fila separada. Só sincroniza aqui quando a
+        # visita ainda não conhece o id remoto do cliente.
+        if not xano_client_id and local_clients is not None and client_id_local in local_clients:
+            local_clients[client_id_local] = sync_client(
+                local_clients[client_id_local],
+                client=client,
+                raise_on_error=raise_on_error,
+            )
+            xano_client_id = local_clients[client_id_local].get("xano_id")
+
+        if not xano_client_id and not xano_visit_id:
+            # Tenta resolver pelo nome salvo na visita (caminho de criação).
             try:
                 remotes = _list_all(client, "/clients")
                 target_name = _as_text(local_visit.get("client_name")).strip().lower()
@@ -637,57 +729,103 @@ def sync_visit(local_visit: dict, client: XanoClient | None = None, token: str |
             except Exception:
                 xano_client_id = None
 
-        if not xano_client_id:
-            _log(f"visita {local_visit.get('id')}: cliente Xano não resolvido; sincronização adiada")
+        if not xano_client_id and not xano_visit_id:
+            message = f"visita {local_visit.get('id')}: cliente Xano não resolvido; sincronização adiada"
+            _log(message)
+            if raise_on_error:
+                raise RuntimeError(message)
             return local_visit
 
-        xano_visit_id = local_visit.get("xano_id")
+        payload = _visit_patch_payload(local_visit)
+        payload_hash = _visit_payload_hash(payload)
         remote: dict | None = None
-        if xano_visit_id:
-            try:
-                data = client.get(f"/visits/{int(xano_visit_id)}")
-                if isinstance(data, dict):
-                    remote = data.get("visit") if isinstance(data.get("visit"), dict) else data
-            except XanoError:
-                remote = None
 
-        if not remote or remote.get("id") is None:
-            create_payload = _visit_create_payload(local_visit, int(xano_client_id), _session_user_id())
+        if xano_visit_id:
+            if local_visit.get("xano_payload_hash") != payload_hash:
+                try:
+                    patched = client.patch(f"/visits/{int(xano_visit_id)}", payload)
+                    if isinstance(patched, dict):
+                        remote = patched.get("visit") if isinstance(patched.get("visit"), dict) else patched
+                    local_visit["xano_payload_hash"] = payload_hash
+                except XanoError as exc:
+                    if exc.status_code == 404:
+                        if not xano_client_id:
+                            raise
+                        create_payload = _visit_create_payload(
+                            local_visit, int(xano_client_id), _session_user_id()
+                        )
+                        created = client.post("/visits", create_payload)
+                        recreated = False
+                        if isinstance(created, dict):
+                            remote = created.get("visit") if isinstance(created.get("visit"), dict) else created
+                            if remote.get("id") is not None:
+                                local_visit["xano_id"] = int(remote["id"])
+                                xano_visit_id = local_visit["xano_id"]
+                                patched = client.patch(f"/visits/{int(xano_visit_id)}", payload)
+                                if isinstance(patched, dict):
+                                    remote = patched.get("visit") if isinstance(patched.get("visit"), dict) else patched
+                                local_visit["xano_payload_hash"] = payload_hash
+                                recreated = True
+                        if not recreated:
+                            raise RuntimeError(
+                                "Xano não devolveu id ao recriar a visita"
+                            )
+                    elif exc.status_code == 400:
+                        # Pode ser visita já finalizada no Xano. Um GET pontual
+                        # apenas neste erro atualiza o estado sem custo normal.
+                        data = client.get(f"/visits/{int(xano_visit_id)}")
+                        if isinstance(data, dict):
+                            remote = data.get("visit") if isinstance(data.get("visit"), dict) else data
+                        if not _is_finalized_remote(remote):
+                            raise
+                    else:
+                        raise
+        else:
+            create_payload = _visit_create_payload(
+                local_visit, int(xano_client_id), _session_user_id()
+            )
             created = client.post("/visits", create_payload)
             if isinstance(created, dict):
                 remote = created.get("visit") if isinstance(created.get("visit"), dict) else created
                 if remote.get("id") is not None:
                     local_visit["xano_id"] = int(remote["id"])
                     xano_visit_id = local_visit["xano_id"]
+                    patched = client.patch(f"/visits/{int(xano_visit_id)}", payload)
+                    if isinstance(patched, dict):
+                        remote = patched.get("visit") if isinstance(patched.get("visit"), dict) else patched
+                    local_visit["xano_payload_hash"] = payload_hash
 
-        if not xano_visit_id or not remote:
+        if not xano_visit_id:
+            message = f"visita {local_visit.get('id')}: Xano não devolveu id"
+            _log(message)
+            if raise_on_error:
+                raise RuntimeError(message)
             return local_visit
 
-        local_visit["xano_client_id"] = int(xano_client_id)
+        if xano_client_id:
+            local_visit["xano_client_id"] = int(xano_client_id)
 
-        # Atualiza dados (PATCH bloqueado se finalizada no Xano; preserva remoto).
-        if not _is_finalized_remote(remote):
-            try:
-                patched = client.patch(f"/visits/{int(xano_visit_id)}", _visit_patch_payload(local_visit))
-                if isinstance(patched, dict):
-                    remote = patched.get("visit") if isinstance(patched.get("visit"), dict) else patched
-            except XanoError as exc:
-                _log(f"PATCH visita {xano_visit_id} falhou: {exc}")
+        if isinstance(remote, dict) and remote.get("status") is not None:
+            local_visit["xano_status"] = _as_text(remote.get("status"))
 
-        local_visit["xano_status"] = _as_text((remote or {}).get("status"))
-        local_visit["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-        # Finalização é uma transição explícita no Xano; o PATCH acima envia os
-        # dados, mas o endpoint /finalize aplica a regra de negócio remota.
+        # Finalização é uma transição explícita no Xano.
         if _xano_status(local_visit.get("status")) == "finalizado":
             if _finalize_visit_remote(client, int(xano_visit_id)):
                 local_visit["xano_status"] = "finalizado"
+            elif raise_on_error:
+                raise RuntimeError(
+                    f"visita {xano_visit_id}: finalização remota não confirmada"
+                )
 
-        # Sincroniza fotografias vinculadas.
-        sync_visit_photos(local_visit, client=client)
+        sync_visit_photos(
+            local_visit, client=client, raise_on_error=raise_on_error
+        )
+        local_visit["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     except Exception as exc:
         _handle_auth_error(exc)
         _log(f"falha ao sincronizar visita {local_visit.get('id')}: {exc}")
+        if raise_on_error:
+            raise
     finally:
         if owns:
             try:
@@ -823,38 +961,64 @@ def _file_fingerprint(path: str) -> str:
 
 
 def _clear_remote_refs(target: dict) -> None:
-    for key in ("xano_id", "xano_image", "xano_uploaded_path", "xano_synced_at"):
-        target.pop(key, None)
+    for key in (
+        "xano_id",
+        "xano_image",
+        "xano_uploaded_path",
+        "xano_synced_at",
+        "xano_caption_hash",
+    ):
+        target[key] = None
 
 
-def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
+def sync_visit_photos(
+    local_visit: dict, client: XanoClient, *, raise_on_error: bool = False
+) -> None:
     """Garante no Xano as fotos, a foto do funcionário e as assinaturas da visita.
 
     - arquivo novo: envia (POST /photos);
-    - arquivo substituído (caminho diferente do último enviado): reenvia a
-      imagem no mesmo registro (PATCH /photos/{id} com o arquivo);
-    - arquivo removido localmente depois de enviado: exclui no Xano;
-    - registro recuperado do Xano sem arquivo local: mantém a referência.
+    - arquivo substituído: reenvia a imagem no mesmo registro (PATCH);
+    - arquivo removido localmente: exclui no Xano;
+    - legenda/ordem: PATCH só quando o hash muda;
+    - a listagem remota só é feita quando algum arquivo mudou.
     """
     xano_visit_id = local_visit.get("xano_id")
     if not xano_visit_id:
         return
 
-    remote_by_id: dict[int, dict] = {}
-    try:
-        for item in _list_all(client, "/photos", {"visit_id": int(xano_visit_id)}):
-            if item.get("id") is not None:
-                remote_by_id[int(item["id"])] = item
-    except Exception as exc:
-        _log(f"não foi possível listar fotos remotas da visita {xano_visit_id}: {exc}")
+    media_items = _media_items(local_visit)
+    needs_remote_list = False
+    for media in media_items:
+        target = media["target"]
+        local_path = media["path"]
+        has_file = bool(local_path) and os.path.exists(local_path)
+        if not has_file:
+            if target.get("xano_id") and _as_text(target.get("xano_uploaded_path")) and not local_path:
+                needs_remote_list = True
+            continue
+        fingerprint = _file_fingerprint(local_path)
+        uploaded_path = _as_text(target.get("xano_uploaded_path"))
+        if not target.get("xano_id") or uploaded_path not in (fingerprint, local_path):
+            needs_remote_list = True
 
-    for media in _media_items(local_visit):
+    remote_by_id: dict[int, dict] = {}
+    if needs_remote_list:
+        try:
+            for item in _list_all(client, "/photos", {"visit_id": int(xano_visit_id)}):
+                if item.get("id") is not None:
+                    remote_by_id[int(item["id"])] = item
+        except Exception as exc:
+            _log(f"não foi possível listar fotos remotas da visita {xano_visit_id}: {exc}")
+
+    errors: list[str] = []
+    for media in media_items:
         target = media["target"]
         local_path = media["path"]
         xano_id = target.get("xano_id")
         uploaded_path = _as_text(target.get("xano_uploaded_path"))
         caption = _photo_caption(media["description"], media["meta"])
         order = str(media["display_order"])
+        caption_hash = _payload_hash({"caption": caption, "order": order})
         try:
             has_file = bool(local_path) and os.path.exists(local_path)
             if not has_file:
@@ -863,18 +1027,25 @@ def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
                     try:
                         client.delete(f"/photos/{int(xano_id)}")
                     except XanoError as exc:
-                        _log(f"falha ao excluir arquivo {xano_id} no Xano: {exc}")
+                        if exc.status_code != 404:
+                            raise
                     _clear_remote_refs(target)
+                continue
+
+            fingerprint = _file_fingerprint(local_path)
+            file_changed = not xano_id or uploaded_path not in (fingerprint, local_path)
+            if not file_changed:
+                if target.get("xano_caption_hash") != caption_hash:
+                    client.patch(
+                        f"/photos/{int(xano_id)}",
+                        data={"caption": caption, "display_order": order},
+                    )
+                    target["xano_caption_hash"] = caption_hash
                 continue
 
             known_remote = bool(xano_id) and (
                 not remote_by_id or int(xano_id) in remote_by_id
             )
-            fingerprint = _file_fingerprint(local_path)
-            if known_remote and uploaded_path in (fingerprint, local_path):
-                client.patch(f"/photos/{int(xano_id)}", data={"caption": caption, "display_order": order})
-                continue
-
             filename = media["filename"] or os.path.basename(local_path) or "arquivo.png"
             with open(local_path, "rb") as fh:
                 files = {"image": (filename, fh, "application/octet-stream")}
@@ -888,7 +1059,11 @@ def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
                 else:
                     result = client.post(
                         "/photos",
-                        data={"visit_id": str(int(xano_visit_id)), "caption": caption, "display_order": order},
+                        data={
+                            "visit_id": str(int(xano_visit_id)),
+                            "caption": caption,
+                            "display_order": order,
+                        },
                         files=files,
                     )
             if isinstance(result, dict) and isinstance(result.get("photo"), dict):
@@ -899,14 +1074,27 @@ def sync_visit_photos(local_visit: dict, client: XanoClient) -> None:
                     target["xano_image"] = result["image"]
                 target["xano_uploaded_path"] = fingerprint
                 target["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                target["xano_caption_hash"] = caption_hash
         except Exception as exc:
             _handle_auth_error(exc)
-            _log(f"falha ao sincronizar arquivo ({media['meta'].get('kind')}) da visita {xano_visit_id}: {exc}")
+            message = (
+                f"falha ao sincronizar arquivo ({media['meta'].get('kind')}) "
+                f"da visita {xano_visit_id}: {exc}"
+            )
+            _log(message)
+            errors.append(message)
+    if errors and raise_on_error:
+        raise RuntimeError(errors[0])
 
 
-def delete_photo(local_photo: Mapping[str, Any], client: XanoClient | None = None,
-                 token: str | None = None) -> bool:
-    """Remove no Xano a fotografia já excluída localmente (best-effort)."""
+def delete_photo(
+    local_photo: Mapping[str, Any],
+    client: XanoClient | None = None,
+    token: str | None = None,
+    *,
+    raise_on_error: bool = False,
+) -> bool:
+    """Remove no Xano a fotografia já excluída localmente."""
     owns = client is None
     if owns:
         if not sync_enabled(token):
@@ -918,8 +1106,16 @@ def delete_photo(local_photo: Mapping[str, Any], client: XanoClient | None = Non
         if xano_id:
             client.delete(f"/photos/{int(xano_id)}")
             return True
+    except XanoError as exc:
+        if exc.status_code == 404:
+            return True
+        _log(f"falha ao excluir foto {local_photo.get('id')} no Xano: {exc}")
+        if raise_on_error:
+            raise
     except Exception as exc:
         _log(f"falha ao excluir foto {local_photo.get('id')} no Xano: {exc}")
+        if raise_on_error:
+            raise
     finally:
         if owns:
             try:
@@ -1092,27 +1288,49 @@ def fetch_visit(xano_visit_id: int, client: XanoClient | None = None, token: str
 
 
 def pull_visits(token: str | None = None) -> list[dict]:
-    """Consulta visitas no Xano e retorna representações locais recuperadas."""
+    """Consulta visitas no Xano e retorna representações locais recuperadas.
+
+    A lista de resumos é sequencial; os detalhes são buscados em paralelo (no
+    máximo 4 por vez) para a abertura do app não ficar lenta.
+    """
     if not sync_enabled(token):
         return []
-    result: list[dict] = []
+    summaries: list[dict] = []
     with _client(token) as client:
         try:
             summaries = _list_all(client, "/visits")
         except Exception as exc:
             _log(f"falha ao listar visitas no Xano: {exc}")
             return []
-        for summary in summaries:
-            vid = summary.get("id") if isinstance(summary, dict) else None
-            if vid is None:
-                continue
-            try:
-                detail = client.get(f"/visits/{int(vid)}")
-                if isinstance(detail, dict):
-                    result.append(_remote_visit_to_local(detail))
-            except Exception as exc:
-                _log(f"falha ao recuperar visita {vid}: {exc}")
-    return result
+
+    def _fetch(vid) -> tuple[int, dict | None]:
+        try:
+            with _client(token) as detail_client:
+                detail = detail_client.get(f"/visits/{int(vid)}")
+            if isinstance(detail, dict):
+                return int(vid), _remote_visit_to_local(detail)
+        except Exception as exc:
+            _log(f"falha ao recuperar visita {vid}: {exc}")
+        return int(vid), None
+
+    indexed: dict[int, dict] = {}
+    ids = [
+        summary.get("id")
+        for summary in summaries
+        if isinstance(summary, dict) and summary.get("id") is not None
+    ]
+    if ids:
+        with ThreadPoolExecutor(max_workers=min(4, len(ids))) as executor:
+            futures = [executor.submit(_fetch, vid) for vid in ids]
+            for future in as_completed(futures):
+                try:
+                    vid, local = future.result()
+                except Exception as exc:
+                    _log(f"falha ao recuperar detalhe de visita: {exc}")
+                    continue
+                if local is not None:
+                    indexed[vid] = local
+    return [indexed[vid] for vid in ids if vid in indexed]
 
 
 # ---------------------------------------------------------------------------
@@ -1307,7 +1525,9 @@ def _list_remote_app_users(client: XanoClient) -> list[dict]:
     ]
 
 
-def push_app_users(users: dict, token: str | None = None) -> dict:
+def push_app_users(
+    users: dict, token: str | None = None, *, raise_on_error: bool = False
+) -> dict:
     """Garante no Xano um registro para cada usuário do aplicativo.
 
     Atualiza ``xano_user_id`` nos registros locais e o status (ativo/bloqueado).
@@ -1321,7 +1541,8 @@ def push_app_users(users: dict, token: str | None = None) -> dict:
     try:
         with _client(token) as client:
             remote_by_email = {
-                _as_text(item.get("email")).lower(): item for item in _list_remote_app_users(client)
+                _as_text(item.get("email")).lower(): item
+                for item in _list_remote_app_users(client)
             }
             for record in users.values():
                 if not isinstance(record, dict):
@@ -1346,17 +1567,24 @@ def push_app_users(users: dict, token: str | None = None) -> dict:
                     continue
                 record["xano_user_id"] = int(remote["id"])
                 if _as_text(remote.get("status")) != wanted_status:
-                    client.patch(f"/users/{int(remote['id'])}/status", {"status": wanted_status})
+                    client.patch(
+                        f"/users/{int(remote['id'])}/status",
+                        {"status": wanted_status},
+                    )
     except Exception as exc:
         _handle_auth_error(exc)
         _log(
             "falha ao sincronizar usuários do app com o Xano "
             f"(a conta de serviço precisa ser administrador): {exc}"
         )
+        if raise_on_error:
+            raise
     return users
 
 
-def block_app_user(xano_user_id, token: str | None = None) -> bool:
+def block_app_user(
+    xano_user_id, token: str | None = None, *, raise_on_error: bool = False
+) -> bool:
     """Bloqueia no Xano um usuário removido do aplicativo."""
     if not xano_user_id or not sync_enabled(token):
         return False
@@ -1367,6 +1595,8 @@ def block_app_user(xano_user_id, token: str | None = None) -> bool:
     except Exception as exc:
         _handle_auth_error(exc)
         _log(f"falha ao bloquear o usuário {xano_user_id} no Xano: {exc}")
+        if raise_on_error:
+            raise
         return False
 
 

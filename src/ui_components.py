@@ -310,25 +310,122 @@ def status_badge(status: str) -> str:
     )
 
 
-def render_sync_indicator():
-    """Indicador discreto do estado de sincronização (armazenamento local)."""
-    last_sync = st.session_state.get("last_sync_at")
-    if last_sync:
-        main_text = f"Última gravação às {last_sync}"
-    else:
-        main_text = "Dados carregados do armazenamento local"
+def _sync_snapshot() -> dict:
+    try:
+        from src import sync_queue
+
+        return sync_queue.snapshot()
+    except Exception:
+        return {}
+
+
+def _sync_status_text(visit_id: str | None = None) -> tuple[str, str, bool]:
+    """Devolve (texto principal, texto secundário, aviso de 10 minutos)."""
+    data = _sync_snapshot()
+    pending = int(data.get("pending") or 0)
+    processing = bool(data.get("processing"))
+    oldest = data.get("oldest_pending_at")
+    last_success = str(data.get("last_success_at") or "")
+    last_error = str(data.get("last_error") or "")
+    last_local = st.session_state.get("last_sync_at")
+    try:
+        from src.sync_queue import item_age_seconds
+
+        age = item_age_seconds(data) if pending else 0.0
+    except Exception:
+        age = 0.0
+
+    if processing:
+        return (
+            "↻ Enviando…",
+            "Salvando no servidor em segundo plano.",
+            False,
+        )
+    if pending == 0:
+        if last_success:
+            hora = last_success.split(" ")[-1][:5] if " " in last_success else last_success[:5]
+            return (f"✓ Salvo no servidor às {hora}", "Tudo enviado.", False)
+        if last_local:
+            return (
+                "✓ Salvo no aparelho",
+                f"Última gravação às {last_local}. Funciona sem internet.",
+                False,
+            )
+        return (
+            "✓ Salvo no aparelho",
+            "Os dados ficam neste dispositivo e funcionam sem internet.",
+            False,
+        )
+    if age < 10 and not last_error:
+        return (
+            "✓ Salvo no aparelho",
+            "Enviando ao servidor em instantes…",
+            False,
+        )
+    plural = "pendência" if pending == 1 else "pendências"
+    return (
+        f"⚠ {pending} {plural} — mantenha o app aberto com internet",
+        "O envio será retomado automaticamente.",
+        age > 600,
+    )
+
+
+def render_bootstrap_indicator():
+    """Indicador discreto da recuperação inicial do Xano (não bloqueia o login)."""
+    try:
+        from src import main as main_module
+
+        status = main_module.bootstrap_status()
+    except Exception:
+        return
+    if status.get("state") not in ("running", "pending"):
+        return
+    st.markdown(
+        """
+        <div class="acn-sync">
+            <span class="acn-sync-dot"></span>
+            <div>
+                <b>Carregando dados do servidor…</b>
+                <div class="acn-sync-sub">Você já pode continuar usando o app.</div>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+
+def render_sync_indicator(visit_id: str | None = None):
+    """Indicador discreto do estado de sincronização local/servidor."""
+    main_text, sub_text, overdue = _sync_status_text(visit_id)
     st.markdown(
         f"""
         <div class="acn-sync">
             <span class="acn-sync-dot"></span>
             <div>
                 <b>{html.escape(main_text)}</b>
-                <div class="acn-sync-sub">Salvo neste dispositivo — funciona sem internet</div>
+                <div class="acn-sync-sub">{html.escape(sub_text)}</div>
             </div>
         </div>
         """,
         unsafe_allow_html=True,
     )
+    if overdue:
+        st.warning(
+            "Há alterações aguardando envio há mais de 10 minutos. "
+            "Mantenha o app aberto com internet."
+        )
+        if st.button(
+            "Tentar enviar agora",
+            key=f"retry_sync_{visit_id or 'sidebar'}",
+            width="stretch",
+        ):
+            try:
+                from src import sync_queue
+
+                sync_queue.retry_now()
+            except Exception:
+                pass
+            st.rerun()
 
 
 def info_banner(message: str, icon: str = "ℹ️"):

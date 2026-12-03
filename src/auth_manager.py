@@ -225,19 +225,47 @@ def _xano_sync_ready() -> bool:
 
 
 def _push_users_to_xano(users: dict) -> None:
-    """Envia os usuários ao Xano e grava os ids remotos, sem bloquear o app."""
+    """Marca o espelho dos usuários para envio em segundo plano."""
     if not _xano_sync_ready():
         return
     try:
-        from src.xano_sync import push_app_users
+        from src import sync_queue
 
-        before = {k: (v or {}).get("xano_user_id") for k, v in users.items() if isinstance(v, dict)}
-        push_app_users(users)
-        after = {k: (v or {}).get("xano_user_id") for k, v in users.items() if isinstance(v, dict)}
-        if before != after:
-            save_users(users)
+        sync_queue.enqueue_user_push()
     except Exception:
         pass
+
+
+def sync_users_to_xano_now() -> dict:
+    """Executa o envio dos usuários (chamado pela fila, fora da UI)."""
+    if not _xano_sync_ready():
+        return {}
+    users = load_users()
+    from src.xano_sync import push_app_users
+
+    before = {
+        key: (record or {}).get("xano_user_id")
+        for key, record in users.items()
+        if isinstance(record, dict)
+    }
+    pushed = push_app_users(dict(users), raise_on_error=True)
+    current = load_users()
+    changed = False
+    for key, record in pushed.items():
+        if not isinstance(record, dict) or key not in current:
+            continue
+        remote_id = record.get("xano_user_id")
+        if remote_id and current[key].get("xano_user_id") != remote_id:
+            current[key]["xano_user_id"] = remote_id
+            changed = True
+    if changed:
+        save_users(current)
+    after = {
+        key: (record or {}).get("xano_user_id")
+        for key, record in users.items()
+        if isinstance(record, dict)
+    }
+    return {"updated": sum(1 for key in before if before.get(key) != after.get(key))}
 
 
 def sync_users_with_xano() -> dict:
@@ -456,9 +484,9 @@ def delete_user(username: str):
     save_users(users)
     if _xano_sync_ready() and isinstance(removed, dict) and removed.get("xano_user_id"):
         try:
-            from src.xano_sync import block_app_user
+            from src import sync_queue
 
-            block_app_user(removed.get("xano_user_id"))
+            sync_queue.enqueue_user_block(removed.get("xano_user_id"))
         except Exception:
             pass
     return True, "Usuário removido com sucesso."

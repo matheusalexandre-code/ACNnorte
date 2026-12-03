@@ -1,13 +1,49 @@
 import base64
+import copy
 import os
 import json
 import tempfile
+import threading
 import uuid
 from datetime import datetime
 
 
 class StorageError(Exception):
     """Erro de persistência com mensagem segura para exibição ao usuário."""
+
+
+# Serializa leituras/gravações locais e a mesclagem dos campos de controle
+# feita pela fila de sincronização. O lock é reentrante porque as funções
+# públicas chamam load/save internamente.
+_DATA_LOCK = threading.RLock()
+_JSON_CACHE: dict[str, tuple[tuple[int, int] | None, dict]] = {}
+_PENDING_SYNC_VISITS: set[str] = set()
+_PENDING_SYNC_CLIENTS: set[str] = set()
+
+
+def _file_signature(path: str) -> tuple[int, int] | None:
+    try:
+        stat = os.stat(path)
+        return (int(stat.st_mtime_ns), int(stat.st_size))
+    except OSError:
+        return None
+
+
+def _load_json_cached(path: str, label: str) -> dict:
+    """Lê o JSON do disco com cache em memória invalidado por mtime/tamanho."""
+    with _DATA_LOCK:
+        signature = _file_signature(path)
+        cached = _JSON_CACHE.get(path)
+        if cached is not None and cached[0] == signature:
+            return copy.deepcopy(cached[1])
+        data = _load_json_file(path, label)
+        _JSON_CACHE[path] = (signature, copy.deepcopy(data))
+        return copy.deepcopy(data)
+
+
+def _invalidate_json_cache(path: str) -> None:
+    with _DATA_LOCK:
+        _JSON_CACHE.pop(path, None)
 
 
 def _load_json_file(path: str, label: str) -> dict:
@@ -33,60 +69,180 @@ def _write_json_file(path: str, data: dict, label: str) -> None:
     """Grava JSON de forma atômica para não corromper dados existentes."""
     directory = os.path.dirname(path) or "."
     os.makedirs(directory, exist_ok=True)
-    fd, temp_path = tempfile.mkstemp(prefix=".acn_", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as file:
-            json.dump(data, file, ensure_ascii=False, indent=4)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temp_path, path)
-    except Exception as exc:
+    with _DATA_LOCK:
+        fd, temp_path = tempfile.mkstemp(prefix=".acn_", suffix=".tmp", dir=directory)
         try:
-            os.remove(temp_path)
-        except Exception:
-            pass
-        raise StorageError(
-            f"Não foi possível salvar {label}. "
-            "Verifique o espaço disponível e tente novamente."
-        ) from exc
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(data, file, ensure_ascii=False, indent=4)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(temp_path, path)
+            _invalidate_json_cache(path)
+        except Exception as exc:
+            try:
+                os.remove(temp_path)
+            except Exception:
+                pass
+            raise StorageError(
+                f"Não foi possível salvar {label}. "
+                "Verifique o espaço disponível e tente novamente."
+            ) from exc
 
 
 def _try_xano_sync_client(client: dict) -> dict:
-    """Sincroniza um cliente com o Xano (best-effort), sem bloquear o fluxo local."""
+    """Marca o cliente para envio em segundo plano (sem bloquear o fluxo local)."""
     try:
-        from src.xano_sync import sync_client, sync_enabled
+        from src.xano_sync import sync_enabled
 
-        if sync_enabled():
-            return sync_client(dict(client))
+        if sync_enabled() and client.get("id"):
+            _PENDING_SYNC_CLIENTS.add(str(client["id"]))
     except Exception:
         pass
     return client
 
 
 def _try_xano_sync_visit(visit: dict, visits: dict = None) -> dict:
-    """Sincroniza uma visita com o Xano (best-effort), sem bloquear o fluxo local."""
+    """Marca a visita para envio em segundo plano (sem bloquear o fluxo local)."""
     try:
-        from src.xano_sync import sync_visit, sync_enabled
+        from src.xano_sync import sync_enabled
 
-        if sync_enabled():
-            clients = load_clients()
-            synced = sync_visit(dict(visit), local_clients=clients)
-            # Persiste possíveis mapeamentos de cliente atualizados.
-            try:
-                save_clients(clients)
-            except Exception:
-                pass
-            return synced
+        if sync_enabled() and visit.get("id"):
+            _PENDING_SYNC_VISITS.add(str(visit["id"]))
     except Exception:
         pass
     return visit
 
 
+_CONTROL_VISIT_KEYS = (
+    "xano_id",
+    "xano_client_id",
+    "xano_status",
+    "xano_synced_at",
+    "xano_payload_hash",
+    "pdf_report",
+)
+_CONTROL_FILE_KEYS = (
+    "xano_id",
+    "xano_image",
+    "xano_uploaded_path",
+    "xano_synced_at",
+    "xano_caption_hash",
+)
+
+
+def _copy_control_keys(target: dict, source: dict, keys) -> None:
+    for key in keys:
+        if key in source:
+            target[key] = copy.deepcopy(source[key])
+
+
+def merge_visit_control_fields(visit_id: str, synced: dict) -> None:
+    """Grava somente os campos de controle devolvidos pelo Xano.
+
+    O registro é relido do disco e apenas os identificadores/metadados remotos
+    são atualizados. O conteúdo que o técnico editou enquanto o envio estava em
+    andamento é preservado.
+    """
+    if not isinstance(synced, dict):
+        return
+    with _DATA_LOCK:
+        visits = load_visits()
+        current = visits.get(str(visit_id))
+        if not isinstance(current, dict):
+            return
+        _copy_control_keys(current, synced, _CONTROL_VISIT_KEYS)
+
+        current_photos = current.get("photos") if isinstance(current.get("photos"), list) else []
+        by_id = {
+            str(photo.get("id")): photo
+            for photo in current_photos
+            if isinstance(photo, dict) and photo.get("id") is not None
+        }
+        for photo in synced.get("photos") or []:
+            if not isinstance(photo, dict):
+                continue
+            target = by_id.get(str(photo.get("id")))
+            if target is not None:
+                _copy_control_keys(target, photo, _CONTROL_FILE_KEYS)
+
+        worker = current.get("worker")
+        synced_worker = synced.get("worker")
+        if isinstance(worker, dict) and isinstance(synced_worker, dict):
+            _copy_control_keys(worker, synced_worker, _CONTROL_FILE_KEYS)
+
+        signatures = current.get("signatures")
+        synced_signatures = synced.get("signatures")
+        if isinstance(signatures, dict) and isinstance(synced_signatures, dict):
+            for role, synced_info in synced_signatures.items():
+                if isinstance(signatures.get(role), dict) and isinstance(synced_info, dict):
+                    _copy_control_keys(signatures[role], synced_info, _CONTROL_FILE_KEYS)
+
+        visits[str(visit_id)] = current
+        save_visits(visits, merge_controls=False)
+
+
+def merge_client_control_fields(clients: dict) -> None:
+    """Grava somente os campos de controle dos clientes que o Xano confirmou."""
+    if not isinstance(clients, dict) or not clients:
+        return
+    with _DATA_LOCK:
+        current = load_clients()
+        changed = False
+        for client_id, synced in clients.items():
+            target = current.get(str(client_id))
+            if not isinstance(target, dict) or not isinstance(synced, dict):
+                continue
+            before = (target.get("xano_id"), target.get("xano_payload_hash"))
+            _copy_control_keys(
+                target,
+                synced,
+                ("xano_id", "xano_synced_at", "xano_payload_hash"),
+            )
+            if (target.get("xano_id"), target.get("xano_payload_hash")) != before:
+                changed = True
+        if changed:
+            save_clients(current, merge_controls=False)
+
+
+def merge_visit_media_paths(visit_id: str, materialized: dict) -> None:
+    """Grava somente os caminhos locais baixados do Xano (fotos/assinaturas)."""
+    if not isinstance(materialized, dict):
+        return
+    with _DATA_LOCK:
+        visits = load_visits()
+        current = visits.get(str(visit_id))
+        if not isinstance(current, dict):
+            return
+        media_keys = ("path", "saved_filename", "xano_uploaded_path", "xano_image")
+        current_photos = current.get("photos") if isinstance(current.get("photos"), list) else []
+        by_id = {
+            str(photo.get("id")): photo
+            for photo in current_photos
+            if isinstance(photo, dict) and photo.get("id") is not None
+        }
+        for photo in materialized.get("photos") or []:
+            if not isinstance(photo, dict):
+                continue
+            target = by_id.get(str(photo.get("id")))
+            if target is not None:
+                _copy_control_keys(target, photo, media_keys)
+        worker = current.get("worker")
+        if isinstance(worker, dict) and isinstance(materialized.get("worker"), dict):
+            _copy_control_keys(worker, materialized["worker"], ("photo_path",) + media_keys)
+        signatures = current.get("signatures")
+        if isinstance(signatures, dict) and isinstance(materialized.get("signatures"), dict):
+            for role, info in materialized["signatures"].items():
+                if isinstance(signatures.get(role), dict) and isinstance(info, dict):
+                    _copy_control_keys(signatures[role], info, media_keys)
+        visits[str(visit_id)] = current
+        save_visits(visits, merge_controls=False)
+
+
 def ensure_visit_media_local(visit_id: str) -> dict:
     """Garante no disco os arquivos da visita (baixando do Xano se faltarem).
 
-    Usado antes de gerar o PDF e ao recuperar dados depois de um reinício do
-    servidor, quando as pastas locais estão vazias mas os arquivos estão no Xano.
+    Usado antes de gerar o PDF e ao exibir a galeria, quando as pastas locais
+    estão vazias mas os arquivos estão no Xano.
     """
     visits = load_visits()
     visit = visits.get(visit_id)
@@ -96,30 +252,40 @@ def ensure_visit_media_local(visit_id: str) -> dict:
         from src.xano_sync import materialize_visit_media
 
         if materialize_visit_media(visit, PHOTOS_DIR, get_worker_photos_dir(), get_signatures_dir()):
-            visits[visit_id] = visit
-            save_visits(visits)
+            merge_visit_media_paths(visit_id, visit)
+            return load_visits().get(visit_id, visit)
     except Exception:
         pass
     return visit
 
 
 def attach_report_to_visit(visit_id: str, pdf_path: str) -> dict | None:
-    """Envia o PDF gerado para o Xano e guarda a referência na visita."""
+    """Espera a fila da visita, envia o PDF e guarda a referência no Xano."""
     try:
-        from src.xano_sync import sync_enabled, upload_visit_report
+        from src import sync_queue
+        from src.xano_sync import sync_enabled
 
         if not sync_enabled():
             return None
-        visits = load_visits()
-        visit = visits.get(visit_id)
-        if not isinstance(visit, dict):
+        if not isinstance(load_visits().get(visit_id), dict):
             return None
-        info = upload_visit_report(visit, pdf_path)
-        if info:
-            visit["pdf_report"] = info
-            visits[visit_id] = visit
-            save_visits(visits)
-        return info
+        # A visita precisa existir no Xano antes do PDF. Se ainda não houver
+        # internet, o PDF fica na fila e é enviado depois, sem ser perdido.
+        visit_synced = sync_queue.flush_for_visit(
+            visit_id, timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT
+        )
+        sync_queue.enqueue_report(visit_id, pdf_path)
+        if not visit_synced:
+            return None
+        if not sync_queue.flush_item(
+            sync_queue.KIND_REPORT,
+            visit_id,
+            timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT,
+        ):
+            return None
+        visit = load_visits().get(visit_id) or {}
+        info = visit.get("pdf_report")
+        return info if isinstance(info, dict) else None
     except Exception:
         return None
 
@@ -134,7 +300,7 @@ def hydrate_from_xano() -> dict:
     """
     summary = {"clients": 0, "visits": 0, "media": 0, "enabled": False}
     try:
-        from src.xano_sync import materialize_visit_media, pull_clients, pull_visits, sync_enabled
+        from src.xano_sync import pull_clients, pull_visits, sync_enabled
     except Exception:
         return summary
     if not sync_enabled():
@@ -144,88 +310,114 @@ def hydrate_from_xano() -> dict:
     def _cnpj_key(value) -> str:
         return "".join(ch for ch in str(value or "") if ch.isdigit())
 
-    clients = load_clients()
-    by_xano = {
-        int(c["xano_id"]): cid for cid, c in clients.items()
-        if isinstance(c, dict) and str(c.get("xano_id") or "").isdigit()
-    }
-    by_cnpj = {
-        _cnpj_key(c.get("cnpj")): cid for cid, c in clients.items()
-        if isinstance(c, dict) and _cnpj_key(c.get("cnpj"))
-    }
-    clients_changed = False
-    for remote in pull_clients():
-        rid = int(remote["xano_id"])
-        if rid in by_xano:
-            continue
-        existing = by_cnpj.get(_cnpj_key(remote.get("cnpj"))) if _cnpj_key(remote.get("cnpj")) else None
-        if existing:
-            clients[existing]["xano_id"] = rid
-            by_xano[rid] = existing
-            clients_changed = True
-            continue
-        clients[remote["id"]] = remote
-        by_xano[rid] = remote["id"]
-        summary["clients"] += 1
-        clients_changed = True
-    if clients_changed:
-        save_clients(clients)
+    # A rede pode demorar. Busca primeiro e só então relê o disco para mesclar,
+    # sem sobrescrever um cliente/visita que o técnico criou nesse intervalo.
+    remote_clients = pull_clients()
+    remote_visits = pull_visits()
 
-    visits = load_visits()
-    known_xano = {
-        int(v["xano_id"]) for v in visits.values()
-        if isinstance(v, dict) and str(v.get("xano_id") or "").isdigit()
-    }
-    visits_changed = False
-    for remote_visit in pull_visits():
-        xano_id = remote_visit.get("xano_id")
-        if xano_id is None or int(xano_id) in known_xano:
-            continue
-        local_id = str(remote_visit.get("id") or f"xano_{xano_id}")
-        if local_id in visits:
-            continue
-        # O id de cliente salvo na visita pode ser de um armazenamento antigo.
-        if remote_visit.get("client_id") not in clients:
-            mapped = by_xano.get(int(remote_visit.get("xano_client_id") or 0))
-            if mapped:
-                remote_visit["client_id"] = mapped
-        client = clients.get(remote_visit.get("client_id")) or {}
-        if client and not remote_visit.get("client_name"):
-            remote_visit["client_name"] = client.get("name", "")
-        try:
-            if materialize_visit_media(remote_visit, PHOTOS_DIR, get_worker_photos_dir(), get_signatures_dir()):
-                summary["media"] += 1
-        except Exception:
-            pass
-        visits[local_id] = remote_visit
-        known_xano.add(int(xano_id))
-        summary["visits"] += 1
-        visits_changed = True
-    if visits_changed:
-        save_visits(visits)
+    with _DATA_LOCK:
+        clients = load_clients()
+        by_xano = {
+            int(c["xano_id"]): cid for cid, c in clients.items()
+            if isinstance(c, dict) and str(c.get("xano_id") or "").isdigit()
+        }
+        by_cnpj = {
+            _cnpj_key(c.get("cnpj")): cid for cid, c in clients.items()
+            if isinstance(c, dict) and _cnpj_key(c.get("cnpj"))
+        }
+        clients_changed = False
+        for remote in remote_clients:
+            rid = int(remote["xano_id"])
+            if rid in by_xano:
+                continue
+            existing = by_cnpj.get(_cnpj_key(remote.get("cnpj"))) if _cnpj_key(remote.get("cnpj")) else None
+            if existing:
+                clients[existing]["xano_id"] = rid
+                by_xano[rid] = existing
+                clients_changed = True
+                continue
+            clients[remote["id"]] = remote
+            by_xano[rid] = remote["id"]
+            summary["clients"] += 1
+            clients_changed = True
+        if clients_changed:
+            save_clients(clients)
+
+        visits = load_visits()
+        known_xano = {
+            int(v["xano_id"]) for v in visits.values()
+            if isinstance(v, dict) and str(v.get("xano_id") or "").isdigit()
+        }
+        visits_changed = False
+        for remote_visit in remote_visits:
+            xano_id = remote_visit.get("xano_id")
+            if xano_id is None or int(xano_id) in known_xano:
+                continue
+            local_id = str(remote_visit.get("id") or f"xano_{xano_id}")
+            if local_id in visits:
+                continue
+            # O id de cliente salvo na visita pode ser de um armazenamento antigo.
+            if remote_visit.get("client_id") not in clients:
+                mapped = by_xano.get(int(remote_visit.get("xano_client_id") or 0))
+                if mapped:
+                    remote_visit["client_id"] = mapped
+            client = clients.get(remote_visit.get("client_id")) or {}
+            if client and not remote_visit.get("client_name"):
+                remote_visit["client_name"] = client.get("name", "")
+            # Os arquivos são baixados sob demanda (galeria ou PDF), não na abertura.
+            visits[local_id] = remote_visit
+            known_xano.add(int(xano_id))
+            summary["visits"] += 1
+            visits_changed = True
+        if visits_changed:
+            save_visits(visits)
     return summary
 
 
-def _try_xano_delete_client(client: dict) -> None:
-    """Desativa o cliente no Xano (best-effort), sem afetar a gravação local."""
+def _try_xano_delete_client(client: dict) -> bool:
+    """Enfileira e espera a desativação do cliente no Xano (até 30 s)."""
     try:
-        from src.xano_sync import delete_client as xano_delete_client, sync_enabled
+        from src import sync_queue
+        from src.xano_sync import sync_enabled
 
-        if sync_enabled():
-            xano_delete_client(dict(client))
+        if not sync_enabled() or not isinstance(client, dict) or not client.get("id"):
+            return True
+        sync_queue.enqueue_client_delete(str(client["id"]), dict(client))
+        return sync_queue.flush_item(
+            sync_queue.KIND_CLIENT_DELETE,
+            str(client["id"]),
+            timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT,
+        )
     except Exception:
-        pass
+        return False
 
 
-def _try_xano_delete_photo(photo: dict) -> None:
-    """Remove a fotografia no Xano (best-effort), sem afetar a gravação local."""
+def _try_xano_delete_photo(photo: dict, visit_id: str | None = None) -> bool:
+    """Enfileira e espera a exclusão da fotografia no Xano (até 30 s)."""
     try:
-        from src.xano_sync import delete_photo as xano_delete_photo, sync_enabled
+        from src import sync_queue
+        from src.xano_sync import sync_enabled
 
-        if sync_enabled():
-            xano_delete_photo(dict(photo))
+        if not sync_enabled() or not isinstance(photo, dict):
+            return True
+        if not photo.get("xano_id"):
+            return True
+        sync_queue.enqueue_photo_delete(
+            str(photo.get("id") or photo.get("xano_id")),
+            photo.get("xano_id"),
+            visit_id=visit_id,
+        )
+        if visit_id:
+            return sync_queue.flush_for_visit(
+                str(visit_id), timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT
+            )
+        return sync_queue.flush_item(
+            sync_queue.KIND_PHOTO_DELETE,
+            str(photo.get("id") or photo.get("xano_id")),
+            timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT,
+        )
     except Exception:
-        pass
+        return False
 
 
 from src.equipment_catalog import (
@@ -293,19 +485,110 @@ def init_storage():
     if not os.path.exists(VISITS_FILE):
         _write_json_file(VISITS_FILE, {}, "os dados de visitas")
 
+def _merge_control_record(incoming: dict, disk: dict) -> None:
+    """Preserva no registro sendo salvo os campos de controle mais recentes."""
+    if not isinstance(incoming, dict) or not isinstance(disk, dict):
+        return
+    _copy_control_keys(incoming, disk, _CONTROL_VISIT_KEYS)
+    disk_photos = disk.get("photos") if isinstance(disk.get("photos"), list) else []
+    incoming_photos = incoming.get("photos") if isinstance(incoming.get("photos"), list) else []
+    by_id = {
+        str(photo.get("id")): photo
+        for photo in incoming_photos
+        if isinstance(photo, dict) and photo.get("id") is not None
+    }
+    for photo in disk_photos:
+        if not isinstance(photo, dict):
+            continue
+        target = by_id.get(str(photo.get("id")))
+        if target is not None:
+            _copy_control_keys(target, photo, _CONTROL_FILE_KEYS)
+    for key in ("worker",):
+        if isinstance(incoming.get(key), dict) and isinstance(disk.get(key), dict):
+            _copy_control_keys(incoming[key], disk[key], _CONTROL_FILE_KEYS)
+    if isinstance(incoming.get("signatures"), dict) and isinstance(disk.get("signatures"), dict):
+        for role, info in disk["signatures"].items():
+            if isinstance(incoming["signatures"].get(role), dict) and isinstance(info, dict):
+                _copy_control_keys(incoming["signatures"][role], info, _CONTROL_FILE_KEYS)
+
+
+def _merge_client_controls_from_disk(clients: dict) -> None:
+    try:
+        disk = _load_json_file(CLIENTS_FILE, "os dados de clientes")
+    except Exception:
+        return
+    for client_id, record in clients.items():
+        disk_record = disk.get(client_id)
+        if isinstance(record, dict) and isinstance(disk_record, dict):
+            _copy_control_keys(
+                record,
+                disk_record,
+                ("xano_id", "xano_synced_at", "xano_payload_hash"),
+            )
+
+
 def load_clients() -> dict:
     init_storage()
-    return _load_json_file(CLIENTS_FILE, "os dados de clientes")
+    return _load_json_cached(CLIENTS_FILE, "os dados de clientes")
 
-def save_clients(clients: dict):
-    _write_json_file(CLIENTS_FILE, clients, "os dados de clientes")
+def save_clients(clients: dict, *, merge_controls: bool = True):
+    with _DATA_LOCK:
+        if merge_controls:
+            _merge_client_controls_from_disk(clients)
+        _write_json_file(CLIENTS_FILE, clients, "os dados de clientes")
+        pending = [
+            client_id
+            for client_id in list(_PENDING_SYNC_CLIENTS)
+            if str(client_id) in {str(key) for key in clients}
+        ]
+        _PENDING_SYNC_CLIENTS.difference_update(pending)
+    if pending:
+        try:
+            from src import sync_queue
+            from src.xano_sync import sync_enabled
+
+            if sync_enabled():
+                for client_id in pending:
+                    sync_queue.enqueue_client(str(client_id))
+        except Exception:
+            pass
 
 def load_visits() -> dict:
     init_storage()
-    return _load_json_file(VISITS_FILE, "os dados de visitas")
+    return _load_json_cached(VISITS_FILE, "os dados de visitas")
 
-def save_visits(visits: dict):
-    _write_json_file(VISITS_FILE, visits, "os dados de visitas")
+def save_visits(visits: dict, *, merge_controls: bool = True):
+    with _DATA_LOCK:
+        if merge_controls:
+            try:
+                disk = _load_json_file(VISITS_FILE, "os dados de visitas")
+            except Exception:
+                disk = {}
+            # Não descarta uma visita que a recuperação em segundo plano acabou
+            # de trazer do Xano enquanto o técnico salvava outra tela.
+            for visit_id, disk_record in disk.items():
+                visits.setdefault(visit_id, disk_record)
+            for visit_id, record in visits.items():
+                disk_record = disk.get(visit_id)
+                if isinstance(record, dict) and isinstance(disk_record, dict):
+                    _merge_control_record(record, disk_record)
+        _write_json_file(VISITS_FILE, visits, "os dados de visitas")
+        pending = [
+            visit_id
+            for visit_id in list(_PENDING_SYNC_VISITS)
+            if str(visit_id) in {str(key) for key in visits}
+        ]
+        _PENDING_SYNC_VISITS.difference_update(pending)
+    if pending:
+        try:
+            from src import sync_queue
+            from src.xano_sync import sync_enabled
+
+            if sync_enabled():
+                for visit_id in pending:
+                    sync_queue.enqueue_visit(str(visit_id))
+        except Exception:
+            pass
 
 def add_client(name: str, cnpj: str, address: str, responsible: str, phone: str, email: str):
     clients = load_clients()
@@ -357,8 +640,12 @@ def delete_client(client_id: str):
         save_clients(clients)
     except StorageError as exc:
         return False, str(exc)
-    _try_xano_delete_client(removed_client)
-    return True, "Cliente removido com sucesso."
+    if _try_xano_delete_client(removed_client):
+        return True, "Cliente removido com sucesso."
+    return True, (
+        "Cliente removido neste aparelho. A exclusão será enviada ao servidor "
+        "quando houver internet."
+    )
 
 def _default_caderno_avaliacao() -> dict:
     """Estrutura padrão do Caderno de Avaliação de Agentes Químicos."""
@@ -531,6 +818,7 @@ def update_visit(
     if visit_id not in visits:
         return False, "Visita não encontrada."
 
+    previous_status = visits[visit_id].get("status")
     visits[visit_id]["forms"] = forms
     visits[visit_id]["observations"] = observations
     visits[visit_id]["conclusions"] = conclusions
@@ -616,7 +904,29 @@ def update_visit(
         save_visits(visits)
     except StorageError as exc:
         return False, str(exc)
+    if previous_status != "Finalizada" and status == "Finalizada":
+        return True, _finalize_sync_message(visit_id)
     return True, "Visita salva com sucesso."
+
+
+def _finalize_sync_message(visit_id: str) -> str:
+    """Espera o envio da visita finalizada e devolve a mensagem ao técnico."""
+    try:
+        from src import sync_queue
+
+        flushed = sync_queue.flush_for_visit(
+            visit_id, timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT
+        )
+        pending = sync_queue.pending_for_visit(visit_id)
+    except Exception:
+        flushed = False
+        pending = 0
+    if not flushed or pending:
+        return (
+            "Visita finalizada neste aparelho. O envio ao servidor ficou pendente "
+            "e será retomado automaticamente quando houver internet."
+        )
+    return "Status atualizado para Finalizada e enviado ao servidor."
 
 
 VISIT_STATUSES = ("Rascunho", "Em Andamento", "Finalizada")
@@ -630,6 +940,7 @@ def set_visit_status(visit_id: str, status: str) -> tuple[bool, str]:
     visits = load_visits()
     if visit_id not in visits:
         return False, "Visita não encontrada."
+    previous_status = visits[visit_id].get("status")
     visits[visit_id]["status"] = clean_status
     visits[visit_id]["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     visits[visit_id] = _try_xano_sync_visit(visits[visit_id], visits)
@@ -637,6 +948,8 @@ def set_visit_status(visit_id: str, status: str) -> tuple[bool, str]:
         save_visits(visits)
     except StorageError as exc:
         return False, str(exc)
+    if previous_status != "Finalizada" and clean_status == "Finalizada":
+        return True, _finalize_sync_message(visit_id)
     return True, f"Status atualizado para {clean_status}."
 
 
@@ -947,6 +1260,7 @@ def save_visit_equipment(visit_id: str, codes) -> tuple[bool, str]:
     visit["equipment"] = equipment
     visit["measurements"] = synced_measurements
     visit["updated_at"] = now
+    visits[visit_id] = _try_xano_sync_visit(visit, visits)
     try:
         save_visits(visits)
     except StorageError as exc:
@@ -1050,6 +1364,7 @@ def update_visit_measurement(visit_id: str, equipment_code: str, **fields) -> tu
     visit["measurements"] = measurements
     visit["equipment"] = equipment
     visit["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    visits[visit_id] = _try_xano_sync_visit(visit, visits)
     try:
         save_visits(visits)
     except StorageError as exc:
@@ -1346,6 +1661,21 @@ def remove_worker_photo(visit_id: str) -> tuple[bool, str]:
         save_visits(visits)
     except StorageError as exc:
         return False, str(exc)
+    try:
+        from src import sync_queue
+        from src.xano_sync import sync_enabled
+
+        if sync_enabled():
+            synced = sync_queue.flush_for_visit(
+                visit_id, timeout=sync_queue.DEFAULT_FLUSH_TIMEOUT
+            )
+            if not synced:
+                return True, (
+                    "Foto do funcionário removida neste aparelho. A exclusão "
+                    "será enviada ao servidor quando houver internet."
+                )
+    except Exception:
+        pass
     return True, "Foto do funcionário removida com sucesso."
 
 
@@ -1605,5 +1935,9 @@ def remove_photo_from_visit(visit_id: str, photo_id: str):
     except StorageError as exc:
         return False, str(exc)
     if removed_photo:
-        _try_xano_delete_photo(removed_photo)
+        if not _try_xano_delete_photo(removed_photo, visit_id=visit_id):
+            return True, (
+                "Fotografia removida neste aparelho. A exclusão será enviada "
+                "ao servidor quando houver internet."
+            )
     return True, "Fotografia removida com sucesso."

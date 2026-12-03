@@ -10,6 +10,7 @@ from src.features.visit_enhancements.photographs.photo_manager import (
 )
 from src.storage_manager import (
     add_photo_to_visit,
+    ensure_visit_media_local,
     get_visit_measurements,
     load_visits,
     remove_photo_from_visit,
@@ -416,6 +417,17 @@ def _render_photo_card(selected_v_id: str, photo: dict, visit: dict):
 
 
 def _render_gallery(selected_v_id: str, visit: dict):
+    photos = list(visit.get("photos", []))
+    if any(
+        isinstance(photo, dict)
+        and isinstance(photo.get("xano_image"), dict)
+        and not (photo.get("path") and os.path.exists(photo.get("path")))
+        for photo in photos
+    ):
+        with st.spinner("Baixando fotos do servidor..."):
+            ensure_visit_media_local(selected_v_id)
+        visit = load_visits().get(selected_v_id, visit)
+
     render_section_title(
         "Galeria da visita",
         "Fotos organizadas por visita, data e equipamento, sem misturar registros de outras empresas ou visitas.",

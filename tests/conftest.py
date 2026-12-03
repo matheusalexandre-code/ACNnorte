@@ -43,3 +43,18 @@ def _isolate_from_real_xano(monkeypatch):
     xano_sync.invalidate_service_token()
     yield
     xano_sync.invalidate_service_token()
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sync_queue(tmp_path):
+    """Mantém a fila em memória e em disco isolada por teste.
+
+    A thread automática fica desligada: cada teste controla quando quer drenar
+    a fila (``sync_queue.flush``), evitando envios concorrentes no meio de uma
+    asserção.
+    """
+    import src.sync_queue as sync_queue
+
+    sync_queue.reset_for_tests(str(tmp_path / "sync_queue.json"), auto_start=False)
+    yield
+    sync_queue.reset_for_tests()

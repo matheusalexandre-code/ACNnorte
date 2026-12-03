@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 import src.storage_manager as storage
+import src.sync_queue as sync_queue
 import src.xano_sync as xano_sync
 
 
@@ -19,6 +20,7 @@ class MockXanoDB:
         self.photos = {}
         self.files = {}
         self.users = {}
+        self.requests = []
         self._cid = 1
         self._vid = 1
         self._pid = 1
@@ -32,6 +34,7 @@ class MockXanoDB:
             self.photos.clear()
             self.files.clear()
             self.users.clear()
+            self.requests.clear()
             self._cid = 1
             self._vid = 1
             self._pid = 1
@@ -120,6 +123,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        with DB.lock:
+            DB.requests.append(("GET", parsed.path))
         if parsed.path.startswith("/vault/"):
             # Arquivos públicos (como o storage do Xano): sem autenticação.
             with DB.lock:
@@ -194,6 +199,8 @@ class Handler(BaseHTTPRequestHandler):
         return _json(self, 404, {"message": "Not found"})
 
     def do_POST(self):
+        with DB.lock:
+            DB.requests.append(("POST", urlparse(self.path).path))
         if not self._auth_ok():
             return _json(self, 401, {"message": "Unauthorized"})
         parsed = urlparse(self.path)
@@ -204,6 +211,15 @@ class Handler(BaseHTTPRequestHandler):
         else:
             body = _read_json_body(self)
             files = {}
+
+        if path.endswith("/finalize") and "/visits/" in path:
+            vid = int(path.split("/visits/", 1)[1].split("/", 1)[0])
+            with DB.lock:
+                visit = DB.visits.get(vid)
+                if not visit:
+                    return _json(self, 404, {"message": "Visita não encontrada"})
+                visit["status"] = "finalizado"
+            return _json(self, 200, dict(visit))
 
         if path.endswith("/clients"):
             with DB.lock:
@@ -302,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
         return _json(self, 404, {"message": "Not found"})
 
     def do_PATCH(self):
+        with DB.lock:
+            DB.requests.append(("PATCH", urlparse(self.path).path))
         if not self._auth_ok():
             return _json(self, 401, {"message": "Unauthorized"})
         parsed = urlparse(self.path)
@@ -371,6 +389,8 @@ class Handler(BaseHTTPRequestHandler):
 
 
     def do_DELETE(self):
+        with DB.lock:
+            DB.requests.append(("DELETE", urlparse(self.path).path))
         if not self._auth_ok():
             return _json(self, 401, {"message": "Unauthorized"})
         path = urlparse(self.path).path.rstrip("/")
@@ -420,6 +440,11 @@ def local_store(tmp_path, monkeypatch):
     yield data_dir
 
 
+def _flush():
+    """Drena a fila em segundo plano de forma determinística no teste."""
+    assert sync_queue.flush_all(timeout=30), sync_queue.snapshot()
+
+
 def _seed_visit(local_store):
     ok, cid, _ = storage.add_client("Empresa Xano", "12.345.678/0001-90", "Rua X", "Resp", "1199", "x@e.com")
     assert ok
@@ -438,6 +463,7 @@ def _seed_visit(local_store):
     storage.update_visit(vid, {"epi": {"ok": "Sim"}}, "Obs local", "Conclusões", "Em Andamento")
     # photo
     storage.add_photo_to_visit(vid, png, "foto.png", "Legenda", horario="08:30", equipment_label="Chrompack 2386", equipment_code="CHR-2386", observations="Obs foto")
+    _flush()
     return cid, vid
 
 
@@ -476,6 +502,7 @@ def test_sync_update_and_query(xano_env, local_store):
 
     ok, _ = storage.update_visit(vid, {"epi": {"ok": "Atualizado"}}, "Obs atualizada", "Conc", "Em Andamento")
     assert ok
+    _flush()
 
     with xano_sync._client("test-token") as client:
         remote = client.get(f"/visits/{int(xid)}")
@@ -495,6 +522,7 @@ def test_sync_no_duplicates_on_repeated_saves(xano_env, local_store):
     # salva novamente (dispara sync)
     storage.update_visit(vid, {"epi": {"ok": "Sim"}}, "Obs local", "Conclusões", "Em Andamento")
     storage.save_visit_weather(vid, 28.0, 55.0, source="Manual")
+    _flush()
     visit2 = storage.load_visits()[vid]
     assert visit2["xano_id"] == xid
 
@@ -572,6 +600,7 @@ def test_worker_photo_and_signatures_are_uploaded(xano_env, local_store):
     _cid, vid = _seed_visit(local_store)
     ok, _ = storage.save_visit_signature(vid, "technical", data_url=SIG_DATA_URL, name="Cláudio")
     assert ok
+    _flush()
     visit = storage.load_visits()[vid]
     remote = _remote_files_of(visit["xano_id"])
 
@@ -591,6 +620,7 @@ def test_replacing_photo_updates_the_image_in_xano(xano_env, local_store):
 
     ok, _ = storage.replace_photo_in_visit(vid, photo["id"], PNG_B, "nova.png", "Legenda nova")
     assert ok, "a substituição deve funcionar"
+    _flush()
 
     visit = storage.load_visits()[vid]
     new_photo = visit["photos"][0]
@@ -608,6 +638,7 @@ def test_removing_worker_photo_deletes_it_in_xano(xano_env, local_store):
 
     ok, _ = storage.remove_worker_photo(vid)
     assert ok
+    _flush()
     visit = storage.load_visits()[vid]
     assert not _remote_files_of(visit["xano_id"]).get("worker")
     assert not visit["worker"].get("xano_id")
@@ -631,6 +662,7 @@ def test_pdf_report_is_saved_in_xano(xano_env, local_store, tmp_path):
 def test_hydrate_restores_clients_visits_and_files_after_restart(xano_env, local_store, tmp_path, monkeypatch):
     _cid, vid = _seed_visit(local_store)
     storage.save_visit_signature(vid, "evaluator", data_url=SIG_DATA_URL, name="Avaliadora")
+    _flush()
     original = storage.load_visits()[vid]
 
     # Simula o reinício do servidor: disco novo e vazio.
@@ -653,6 +685,10 @@ def test_hydrate_restores_clients_visits_and_files_after_restart(xano_env, local
     assert clients[restored["client_id"]]["name"] == "Empresa Xano"
     assert restored["caderno_avaliacao"] == original["caderno_avaliacao"]
 
+    # Os binários são baixados sob demanda (galeria/PDF), não na abertura.
+    assert summary["media"] == 0
+    storage.ensure_visit_media_local(original["id"])
+    restored = storage.load_visits()[original["id"]]
     photo_path = restored["photos"][0]["path"]
     assert photo_path.startswith(str(fresh)) and open(photo_path, "rb").read()
     assert open(restored["worker"]["photo_path"], "rb").read()
@@ -663,6 +699,7 @@ def test_hydrate_restores_clients_visits_and_files_after_restart(xano_env, local
     again = storage.hydrate_from_xano()
     assert again["clients"] == 0 and again["visits"] == 0
     storage.update_visit(original["id"], {"epi": {"ok": "Sim"}}, "Obs", "Conc", "Em Andamento")
+    _flush()
     assert len(DB.photos) == files_before
 
 
@@ -684,6 +721,7 @@ def test_app_users_are_mirrored_in_xano(xano_env, users_file):
     auth = users_file
     ok, _ = auth.add_user("Técnico Novo")
     assert ok
+    _flush()
 
     emails = {u["email"]: u for u in DB.users.values()}
     assert xano_sync.app_user_email("usr_ana_norte") in emails
@@ -693,17 +731,21 @@ def test_app_users_are_mirrored_in_xano(xano_env, users_file):
 
     ok, _ = auth.toggle_user_status("Técnico Novo")
     assert ok
+    _flush()
     assert emails[new_email]["status"] == "bloqueado"
 
     ok, _ = auth.toggle_user_status("Técnico Novo")
+    _flush()
     ok, _ = auth.delete_user("Técnico Novo")
     assert ok
+    _flush()
     assert DB.users[emails[new_email]["id"]]["status"] == "bloqueado"
 
 
 def test_users_are_restored_after_restart(xano_env, users_file, tmp_path, monkeypatch):
     auth = users_file
     auth.add_user("Maria Campo")
+    _flush()
     assert any(u["name"] == "Maria Campo" for u in DB.users.values())
 
     # Disco novo: só os usuários iniciais existem localmente.
@@ -722,6 +764,7 @@ def test_users_are_restored_after_restart(xano_env, users_file, tmp_path, monkey
 def test_resigning_replaces_signature_image_in_same_record(xano_env, local_store):
     _cid, vid = _seed_visit(local_store)
     storage.save_visit_signature(vid, "technical", data_url=SIG_DATA_URL, name="Cláudio")
+    _flush()
     visit = storage.load_visits()[vid]
     sig_id = visit["signatures"]["technical"]["xano_id"]
 
@@ -729,6 +772,7 @@ def test_resigning_replaces_signature_image_in_same_record(xano_env, local_store
     new_sig = "data:image/png;base64," + base64.b64encode(PNG_B).decode()
     ok, _ = storage.save_visit_signature(vid, "technical", data_url=new_sig)
     assert ok
+    _flush()
     visit = storage.load_visits()[vid]
     assert visit["signatures"]["technical"]["xano_id"] == sig_id
     assert DB.files[DB.photos[sig_id]["image"]["path"]] == PNG_B
