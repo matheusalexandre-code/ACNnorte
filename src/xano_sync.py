@@ -1448,11 +1448,44 @@ def materialize_visit_media(local_visit: dict, photos_dir: str, worker_dir: str,
     return changed
 
 
+# O plano gratuito do Xano não guarda anexos que não sejam imagem: o envio do
+# PDF responde "Not supported. Please upgrade your Xano instance.". Nesse caso
+# o PDF fica só no aparelho (ele pode ser gerado de novo a partir dos dados e
+# das fotos, que estão no Xano) e o envio não é repetido sem fim.
+_REPORT_UPLOAD_UNSUPPORTED = False
+_UNSUPPORTED_MARKERS = ("not supported", "upgrade your xano")
+
+
+def _is_unsupported_plan_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(marker in text for marker in _UNSUPPORTED_MARKERS)
+
+
+def _local_only_report(pdf_path: str) -> dict:
+    return {
+        "stored": "local",
+        "reason": "O plano atual do Xano não aceita arquivos PDF; o relatório pode ser gerado de novo pelo app.",
+        "uploaded_at": "",
+        "filename": os.path.basename(pdf_path or ""),
+    }
+
+
+def report_upload_supported() -> bool:
+    return not _REPORT_UPLOAD_UNSUPPORTED
+
+
 def upload_visit_report(local_visit: Mapping[str, Any], pdf_path: str, token: str | None = None) -> dict | None:
-    """Envia o PDF do relatório para o Xano (campo visits.pdf_report_url)."""
+    """Envia o PDF do relatório para o Xano (campo visits.pdf_report_url).
+
+    Se o plano do Xano não aceitar PDF, devolve um registro ``stored=local``
+    para que a fila não tente de novo a cada poucos minutos.
+    """
+    global _REPORT_UPLOAD_UNSUPPORTED
     xano_visit_id = local_visit.get("xano_id") if isinstance(local_visit, Mapping) else None
     if not xano_visit_id or not pdf_path or not os.path.exists(pdf_path):
         return None
+    if _REPORT_UPLOAD_UNSUPPORTED:
+        return _local_only_report(pdf_path)
     if not sync_enabled(token):
         return None
     try:
@@ -1468,6 +1501,13 @@ def upload_visit_report(local_visit: Mapping[str, Any], pdf_path: str, token: st
                 "filename": os.path.basename(pdf_path),
             }
     except Exception as exc:
+        if _is_unsupported_plan_error(exc):
+            _REPORT_UPLOAD_UNSUPPORTED = True
+            _log(
+                "o plano do Xano não aceita PDF; os relatórios ficam no aparelho "
+                "e podem ser gerados de novo a partir dos dados salvos no Xano"
+            )
+            return _local_only_report(pdf_path)
         _handle_auth_error(exc)
         _log(f"falha ao enviar o PDF da visita {local_visit.get('id')}: {exc}")
     return None

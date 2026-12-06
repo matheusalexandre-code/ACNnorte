@@ -27,7 +27,7 @@ query "users" verb=GET {
     }
 
     db.query users {
-      where = ($input.status == null || $db.users.status == $input.status) && ($input.role == null || $db.users.role == $input.role)
+      where = $db.users.status ==? $input.status && $db.users.role ==? $input.role
       sort = {created_at: "desc"}
       return = {
         type: "list"

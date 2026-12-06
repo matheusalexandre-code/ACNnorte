@@ -21,6 +21,7 @@ class MockXanoDB:
         self.files = {}
         self.users = {}
         self.requests = []
+        self.report_unsupported = False
         self._cid = 1
         self._vid = 1
         self._pid = 1
@@ -35,6 +36,7 @@ class MockXanoDB:
             self.files.clear()
             self.users.clear()
             self.requests.clear()
+            self.report_unsupported = False
             self._cid = 1
             self._vid = 1
             self._pid = 1
@@ -283,6 +285,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.endswith("/report") and "/visits/" in path:
             vid = int(path.split("/visits/", 1)[1].split("/", 1)[0])
+            if DB.report_unsupported:
+                # Resposta real do plano gratuito do Xano para anexos PDF.
+                return _json(self, 403, {"code": "ERROR_CODE_ACCESS_DENIED", "message": "Not supported. Please upgrade your Xano instance."})
             report = files.get("report") or {}
             with DB.lock:
                 visit = DB.visits.get(vid)
@@ -657,6 +662,29 @@ def test_pdf_report_is_saved_in_xano(xano_env, local_store, tmp_path):
     assert DB.files[info["xano_file"]["path"]] == b"%PDF-1.4 teste"
     remote = DB.visits[int(visit["xano_id"])]
     assert remote["pdf_report_url"]["name"] == "Relatorio.pdf"
+
+
+def test_pdf_report_on_free_plan_stays_local_and_does_not_block_queue(xano_env, local_store, tmp_path, monkeypatch):
+    monkeypatch.setattr(xano_sync, "_REPORT_UPLOAD_UNSUPPORTED", False)
+    DB.report_unsupported = True
+    _cid, vid = _seed_visit(local_store)
+    pdf = tmp_path / "Relatorio.pdf"
+    pdf.write_bytes(b"%PDF-1.4 teste")
+
+    info = storage.attach_report_to_visit(vid, str(pdf))
+    assert info and info["stored"] == "local"
+    assert sync_queue.pending_count() == 0
+
+    visit = storage.load_visits()[vid]
+    assert visit["pdf_report"]["stored"] == "local"
+    assert not xano_sync.report_upload_supported()
+
+    # Um segundo PDF não chama mais o Xano: nada de repetir a cada 2 minutos.
+    before = sum(1 for r in DB.requests if str(r).endswith("/report") or "/report" in str(r))
+    storage.attach_report_to_visit(vid, str(pdf))
+    after = sum(1 for r in DB.requests if str(r).endswith("/report") or "/report" in str(r))
+    assert after == before
+    assert sync_queue.pending_count() == 0
 
 
 def test_hydrate_restores_clients_visits_and_files_after_restart(xano_env, local_store, tmp_path, monkeypatch):
