@@ -119,6 +119,7 @@ _CONTROL_VISIT_KEYS = (
     "xano_status",
     "xano_synced_at",
     "xano_payload_hash",
+    "xano_finalize_pending",
     "pdf_report",
 )
 _CONTROL_FILE_KEYS = (

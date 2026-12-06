@@ -22,6 +22,7 @@ class MockXanoDB:
         self.users = {}
         self.requests = []
         self.report_unsupported = False
+        self.finalize_fails = False
         self._cid = 1
         self._vid = 1
         self._pid = 1
@@ -37,6 +38,7 @@ class MockXanoDB:
             self.users.clear()
             self.requests.clear()
             self.report_unsupported = False
+            self.finalize_fails = False
             self._cid = 1
             self._vid = 1
             self._pid = 1
@@ -216,6 +218,8 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.endswith("/finalize") and "/visits/" in path:
             vid = int(path.split("/visits/", 1)[1].split("/", 1)[0])
+            if DB.finalize_fails:
+                return _json(self, 500, {"code": "ERROR_FATAL", "message": "O checklist de EPI precisa estar preenchido antes de finalizar."})
             with DB.lock:
                 visit = DB.visits.get(vid)
                 if not visit:
@@ -685,6 +689,53 @@ def test_pdf_report_on_free_plan_stays_local_and_does_not_block_queue(xano_env, 
     after = sum(1 for r in DB.requests if str(r).endswith("/report") or "/report" in str(r))
     assert after == before
     assert sync_queue.pending_count() == 0
+
+
+def test_finalize_refused_by_xano_does_not_duplicate_visit(xano_env, local_store):
+    DB.finalize_fails = True
+    _cid, vid = _seed_visit(local_store)
+    ok, _ = storage.set_visit_status(vid, "Finalizada")
+    assert ok
+    _flush()
+    # A fila esvazia (não fica tentando a cada poucos minutos)...
+    assert sync_queue.pending_count() == 0
+    visit = storage.load_visits()[vid]
+    assert visit.get("xano_id")
+    assert visit.get("xano_finalize_pending") is True
+    # ... e nenhuma visita foi criada de novo no Xano.
+    storage.update_visit(vid, {"epi": {"ok": "Não"}}, "Obs 2", "Conclusões", "Finalizada")
+    _flush()
+    assert len(DB.visits) == 1
+    assert sync_queue.pending_count() == 0
+
+
+def test_xano_client_retries_when_rate_limited(monkeypatch):
+    from src.core.database import xano_client as xc
+
+    calls = []
+
+    class _Resp:
+        def __init__(self, status):
+            self.status_code = status
+            self.headers = {"Retry-After": "0"}
+            self.content = b'{"ok": true}' if status == 200 else b'{"message": "Too many requests"}'
+            self.text = self.content.decode()
+
+        def json(self):
+            return json.loads(self.content)
+
+    class _Session:
+        def request(self, **kwargs):
+            calls.append(kwargs["url"])
+            return _Resp(429 if len(calls) < 3 else 200)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(xc.time, "sleep", lambda _s: None)
+    client = xc.XanoClient(base_url="https://exemplo.invalid/api:x", session=_Session())
+    assert client.get("/visits/1") == {"ok": True}
+    assert len(calls) == 3
 
 
 def test_hydrate_restores_clients_visits_and_files_after_restart(xano_env, local_store, tmp_path, monkeypatch):

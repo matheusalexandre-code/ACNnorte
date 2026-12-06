@@ -809,13 +809,16 @@ def sync_visit(
             local_visit["xano_status"] = _as_text(remote.get("status"))
 
         # Finalização é uma transição explícita no Xano.
+        # Se o Xano recusar (ex.: checklists do Xano vazios), os dados da visita
+        # já estão salvos; só a etiqueta "finalizado" fica pendente. Não é um
+        # erro que trave a fila: repetir a cada poucos minutos não muda nada e,
+        # antes, fazia a visita ser criada de novo (duplicada).
         if _xano_status(local_visit.get("status")) == "finalizado":
             if _finalize_visit_remote(client, int(xano_visit_id)):
                 local_visit["xano_status"] = "finalizado"
-            elif raise_on_error:
-                raise RuntimeError(
-                    f"visita {xano_visit_id}: finalização remota não confirmada"
-                )
+                local_visit["xano_finalize_pending"] = False
+            else:
+                local_visit["xano_finalize_pending"] = True
 
         sync_visit_photos(
             local_visit, client=client, raise_on_error=raise_on_error
@@ -1129,6 +1132,22 @@ def delete_photo(
 # Recuperação (Xano -> local)
 # ---------------------------------------------------------------------------
 
+def _xano_timestamp_text(value: Any) -> str:
+    """O Xano guarda datas como milissegundos; o app usa "AAAA-MM-DD HH:MM:SS"."""
+    if value in (None, ""):
+        return ""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return _as_text(value)
+    if number > 10_000_000_000:  # milissegundos
+        number /= 1000.0
+    try:
+        return datetime.fromtimestamp(number).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, OSError, ValueError):
+        return _as_text(value)
+
+
 def _remote_visit_to_local(remote: Mapping[str, Any], existing: dict | None = None) -> dict:
     visit_data = remote.get("visit") if isinstance(remote.get("visit"), dict) else remote
     photos_remote = remote.get("photos") if isinstance(remote.get("photos"), list) else []
@@ -1258,8 +1277,12 @@ def _remote_visit_to_local(remote: Mapping[str, Any], existing: dict | None = No
     if isinstance(report, dict) and report:
         local["pdf_report"] = {"xano_file": report, "url": remote_file_url(report)}
     local["xano_synced_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    local.setdefault("created_at", _as_text(visit_data.get("created_at")))
-    local["updated_at"] = _as_text(visit_data.get("updated_at") or local.get("updated_at") or "")
+    local.setdefault("created_at", _xano_timestamp_text(visit_data.get("created_at")))
+    local["updated_at"] = (
+        _as_text(ext.get("local_updated_at"))
+        or _xano_timestamp_text(visit_data.get("updated_at"))
+        or _as_text(local.get("updated_at") or "")
+    )
     return local
 
 
@@ -1320,7 +1343,8 @@ def pull_visits(token: str | None = None) -> list[dict]:
         if isinstance(summary, dict) and summary.get("id") is not None
     ]
     if ids:
-        with ThreadPoolExecutor(max_workers=min(4, len(ids))) as executor:
+        # Poucas por vez: o plano gratuito do Xano limita requisições por segundo.
+        with ThreadPoolExecutor(max_workers=min(2, len(ids))) as executor:
             futures = [executor.submit(_fetch, vid) for vid in ids]
             for future in as_completed(futures):
                 try:
@@ -1541,7 +1565,7 @@ def pull_clients(token: str | None = None) -> list[dict]:
                 "responsible": _as_text(remote.get("responsible_person")).strip(),
                 "phone": _as_text(remote.get("phone")).strip(),
                 "email": _as_text(remote.get("email")).strip(),
-                "created_at": _as_text(remote.get("created_at")),
+                "created_at": _xano_timestamp_text(remote.get("created_at")),
                 "xano_synced_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             }
         )

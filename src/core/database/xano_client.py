@@ -27,6 +27,37 @@ ENV_FILE = PROJECT_ROOT / ".env"
 DEFAULT_SMOKE_PATH = "/auth/me"
 
 
+# Esperas (em segundos) entre novas tentativas quando o Xano responde 429.
+RATE_LIMIT_DELAYS: tuple[float, ...] = (2.0, 3.0, 5.0, 8.0, 10.0, 10.0)
+RATE_LIMIT_MAX_WAIT = 20.0
+
+
+def _retry_after_seconds(response: "requests.Response", default: float) -> float:
+    try:
+        value = float(response.headers.get("Retry-After", ""))
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return default
+    return min(value, RATE_LIMIT_MAX_WAIT)
+
+
+def _rewind_files(files: Any) -> None:
+    """Volta ao início os arquivos enviados, para reenviar o mesmo conteúdo."""
+    if not files:
+        return
+    values = files.values() if isinstance(files, Mapping) else files
+    for value in values:
+        candidates = value if isinstance(value, (tuple, list)) else (value,)
+        for item in candidates:
+            seek = getattr(item, "seek", None)
+            if callable(seek):
+                try:
+                    seek(0)
+                except Exception:
+                    pass
+
+
 class XanoError(Exception):
     """Erro retornado pela API ou pela configuração do cliente Xano."""
 
@@ -144,22 +175,33 @@ class XanoClient:
         if headers:
             request_headers.update(headers)
 
-        try:
-            response = self.session.request(
-                method=method.upper(),
-                url=url,
-                params=params,
-                json=json,
-                data=data,
-                files=files,
-                headers=request_headers,
-                timeout=self.timeout if timeout is None else timeout,
-            )
-        except requests.RequestException as exc:
-            raise XanoConnectionError(
-                f"Não foi possível conectar ao Xano em {url}. "
-                "Verifique a URL, a internet e o status do workspace."
-            ) from exc
+        attempt = 0
+        while True:
+            try:
+                response = self.session.request(
+                    method=method.upper(),
+                    url=url,
+                    params=params,
+                    json=json,
+                    data=data,
+                    files=files,
+                    headers=request_headers,
+                    timeout=self.timeout if timeout is None else timeout,
+                )
+            except requests.RequestException as exc:
+                raise XanoConnectionError(
+                    f"Não foi possível conectar ao Xano em {url}. "
+                    "Verifique a URL, a internet e o status do workspace."
+                ) from exc
+
+            # O plano gratuito do Xano limita as requisições por segundo e
+            # responde 429. Espera um pouco e tenta de novo em vez de falhar:
+            # sem isso, a recuperação de várias visitas perdia a maior parte.
+            if response.status_code != 429 or attempt >= len(RATE_LIMIT_DELAYS):
+                break
+            time.sleep(_retry_after_seconds(response, RATE_LIMIT_DELAYS[attempt]))
+            attempt += 1
+            _rewind_files(files)
 
         if response.status_code >= 400 and response.status_code not in allow_statuses:
             raise self._error_from_response(response)

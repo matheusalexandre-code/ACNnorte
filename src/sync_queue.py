@@ -313,18 +313,22 @@ def _process_visit(item: dict[str, Any]) -> None:
     if not isinstance(visit, dict):
         return  # removida localmente: não há mais o que enviar
     clients = storage_manager.load_clients()
-    synced = xano_sync.sync_visit(
-        dict(visit), local_clients=clients, raise_on_error=True
-    )
+    working = dict(visit)
+    try:
+        synced = xano_sync.sync_visit(
+            working, local_clients=clients, raise_on_error=True
+        )
+    except Exception:
+        # Mesmo com erro depois da criação (ex.: foto), guarda o id que o Xano
+        # devolveu. Sem isso, a próxima tentativa criava a visita de novo.
+        if working.get("xano_id"):
+            storage_manager.merge_client_control_fields(clients)
+            storage_manager.merge_visit_control_fields(visit_id, working)
+        raise
     if not synced.get("xano_id"):
         raise RuntimeError("visita ainda sem cliente/registro no Xano")
     storage_manager.merge_client_control_fields(clients)
     storage_manager.merge_visit_control_fields(visit_id, synced)
-    if (
-        xano_sync._xano_status(visit.get("status")) == "finalizado"
-        and str(synced.get("xano_status") or "").strip().lower() != "finalizado"
-    ):
-        raise RuntimeError("visita finalizada localmente, mas finalização remota pendente")
 
 
 def _process_client(item: dict[str, Any]) -> None:

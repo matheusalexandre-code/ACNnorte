@@ -662,7 +662,7 @@ query "visits" verb=GET {
 
   stack {
     db.query visits {
-      where = $db.visits.status ==? $input.status && $db.visits.client_id ==? $input.client_id && $db.visits.user_id ==? $input.user_id && $db.visits.visit_date >=? $input.date_from && $db.visits.visit_date <=? $input.date_to
+      where = $db.visits.status ==? $input.status && $db.visits.client_id ==? $input.client_id && $db.visits.user_id ==? $input.user_id
       sort = {updated_at: "desc"}
       return = {
         type: "list"
