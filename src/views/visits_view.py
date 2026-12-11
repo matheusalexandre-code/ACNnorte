@@ -35,6 +35,9 @@ from src.signature_pad import (
     signature_state_has_drawing,
 )
 from src.storage_manager import (
+    CADERNO_TIPO_RUIDO,
+    CADERNO_TITULOS,
+    caderno_tipo,
     SIGNATURE_LABELS,
     SIGNATURE_ROLES,
     VISIT_STATUSES,
@@ -122,6 +125,15 @@ CADERNO_REQUIRED_FIELDS = (
     ("data_amostragem", "Data de amostragem"),
     ("funcionario", "Funcionário"),
 )
+# No caderno de ruído não existe "agente químico".
+CADERNO_RUIDO_REQUIRED_FIELDS = (
+    ("empresa_avaliada", "Empresa avaliada"),
+    ("data_amostragem", "Data da medição"),
+    ("funcionario", "Funcionário"),
+)
+
+# Incremento de duplicação de dose (q) usado na dosimetria de ruído.
+INCREMENTO_DUPLICACAO_OPCOES = ("", "3 dB (NHO 01)", "5 dB (NR-15)")
 
 
 # ---------------------------------------------------------------------------
@@ -1213,12 +1225,17 @@ def _validate_required(forms: dict):
     return pending
 
 
-def _validate_caderno_required(caderno: dict) -> list[str]:
+def _validate_caderno_required(caderno: dict, tipo: str = "") -> list[str]:
     """Lista os rótulos dos campos essenciais do caderno ainda vazios."""
     caderno = caderno if isinstance(caderno, dict) else {}
+    required = (
+        CADERNO_RUIDO_REQUIRED_FIELDS
+        if tipo == CADERNO_TIPO_RUIDO
+        else CADERNO_REQUIRED_FIELDS
+    )
     return [
         label
-        for field, label in CADERNO_REQUIRED_FIELDS
+        for field, label in required
         if not str(caderno.get(field) or "").strip()
     ]
 
@@ -1226,7 +1243,7 @@ def _validate_caderno_required(caderno: dict) -> list[str]:
 def _finalization_problems(visit: dict, caderno: dict) -> list[str]:
     """Mensagem única de pendências: campos essenciais do caderno + assinaturas."""
     problems = []
-    missing_fields = _validate_caderno_required(caderno)
+    missing_fields = _validate_caderno_required(caderno, caderno_tipo(visit))
     if missing_fields:
         problems.append(
             "Preencha os campos essenciais do caderno: "
@@ -1772,41 +1789,8 @@ def _render_worker_photo_block(visit_id: str, visit: dict, draft: dict, read_onl
                 st.error(message)
 
 
-def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
-    render_section_title(
-        "Caderno de Avaliação de Agentes Químicos",
-        "Etapa principal da avaliação. Preencha os blocos abaixo, salve e finalize ou continue a visita.",
-        "📓",
-    )
-
-    clients = load_clients()
-    client = clients.get(str(draft.get("client_id") or visit.get("client_id") or ""), {})
-    caderno = draft.setdefault("caderno_avaliacao", get_caderno_avaliacao(visit))
-
-    # Prefill a partir de dados existentes (sem sobrescrever)
-    if not caderno.get("empresa_avaliada"):
-        caderno["empresa_avaliada"] = client.get("name") or draft.get("client_name") or visit.get("client_name", "")
-    if not caderno.get("funcionario"):
-        caderno["funcionario"] = draft.get("worker_name") or _visit_worker_name(visit)
-    if not caderno.get("avaliador"):
-        caderno["avaliador"] = str(draft.get("technician") or visit.get("technician") or "")
-
-    # Bloco A — Identificação da empresa
-    with st.container(border=True):
-        st.markdown("#### 1. Empresa")
-        a1, a2, a3 = st.columns([2, 1, 1])
-        with a1:
-            st.text_input("Empresa Avaliada", value=str(caderno.get("empresa_avaliada") or ""),
-                          key=_caderno_key(visit_id, "empresa_avaliada"), on_change=_autosave_caderno, args=(visit_id, "empresa_avaliada"),
-                          help="Reutiliza a empresa selecionada na visita.")
-        with a2:
-            st.text_input("Unidade", value=str(caderno.get("unidade") or ""),
-                          key=_caderno_key(visit_id, "unidade"), on_change=_autosave_caderno, args=(visit_id, "unidade"))
-        with a3:
-            st.text_input("Estado", value=str(caderno.get("estado") or ""),
-                          key=_caderno_key(visit_id, "estado"), on_change=_autosave_caderno, args=(visit_id, "estado"))
-
-    # Bloco B — Agente químico e amostragem
+def _render_caderno_quimico_block(visit_id: str, draft: dict, caderno: dict):
+    """Bloco 2 do caderno de agentes químicos (amostragem)."""
     with st.container(border=True):
         st.markdown("#### 2. Amostragem")
         b1, b2, b3 = st.columns(3)
@@ -1852,6 +1836,147 @@ def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
                           key=_caderno_key(visit_id, "temperatura_amostragem"), on_change=_autosave_caderno, args=(visit_id, "temperatura_amostragem"),
                           help="Temperatura da amostragem química (diferente da temperatura meteorológica da visita).")
 
+
+def _caderno_date_time_inputs(visit_id: str, draft: dict, caderno: dict, date_label: str):
+    """Data e horários (comuns aos dois cadernos)."""
+    da_key = _caderno_key(visit_id, "data_amostragem")
+    raw_da = caderno.get("data_amostragem") or ""
+    if da_key not in st.session_state:
+        st.session_state[da_key] = _parse_date_safe(raw_da) or _parse_date_safe(draft.get("date_start"))
+    elif not isinstance(st.session_state.get(da_key), (date, type(None))) or isinstance(st.session_state.get(da_key), datetime):
+        st.session_state[da_key] = _parse_date_safe(st.session_state.get(da_key))
+    st.date_input(
+        date_label,
+        value=st.session_state.get(da_key) if isinstance(st.session_state.get(da_key), date) and not isinstance(st.session_state.get(da_key), datetime) else None,
+        key=da_key,
+    )
+    hi_key = _caderno_key(visit_id, "hora_inicial")
+    hf_key = _caderno_key(visit_id, "hora_final")
+    for tkey, raw in ((hi_key, caderno.get("hora_inicial")), (hf_key, caderno.get("hora_final"))):
+        if tkey not in st.session_state:
+            st.session_state[tkey] = _parse_time_safe(raw)
+        elif not isinstance(st.session_state.get(tkey), (time, type(None))) or isinstance(st.session_state.get(tkey), datetime):
+            st.session_state[tkey] = _parse_time_safe(st.session_state.get(tkey))
+    st.time_input(
+        "Hora Inicial",
+        value=st.session_state.get(hi_key) if isinstance(st.session_state.get(hi_key), time) else None,
+        key=hi_key,
+    )
+    st.time_input(
+        "Hora Final",
+        value=st.session_state.get(hf_key) if isinstance(st.session_state.get(hf_key), time) else None,
+        key=hf_key,
+    )
+
+
+def _caderno_text(visit_id: str, caderno: dict, field: str, label: str, **kwargs):
+    st.text_input(
+        label,
+        value=str(caderno.get(field) or ""),
+        key=_caderno_key(visit_id, field),
+        on_change=_autosave_caderno,
+        args=(visit_id, field),
+        **kwargs,
+    )
+
+
+def _render_caderno_ruido_block(visit_id: str, visit: dict, draft: dict, caderno: dict):
+    """Bloco 2 do caderno de ruído: medição com dosímetro."""
+    with st.container(border=True):
+        st.markdown("#### 2. Dosimetria de ruído")
+        st.markdown(
+            f"**Dosímetro(s):** {_equipment_summary(load_visits().get(visit_id, visit))}"
+        )
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            _caderno_date_time_inputs(visit_id, draft, caderno, "Data da Medição")
+        with r2:
+            _caderno_text(visit_id, caderno, "calibrador", "Calibrador (marca / nº)")
+            _caderno_text(visit_id, caderno, "calibracao_inicial_db", "Calibração inicial (dB)", placeholder="Ex.: 114,0")
+            _caderno_text(visit_id, caderno, "calibracao_final_db", "Calibração final (dB)", placeholder="Ex.: 114,0")
+        with r3:
+            _caderno_text(visit_id, caderno, "criterio_referencia_db", "Critério de referência (dB(A))", placeholder="85")
+            _caderno_text(visit_id, caderno, "nivel_limiar_db", "Nível limiar de integração (dB(A))", placeholder="80")
+            q_key = _caderno_key(visit_id, "incremento_duplicacao")
+            current_q = str(caderno.get("incremento_duplicacao") or "")
+            options = list(INCREMENTO_DUPLICACAO_OPCOES)
+            if current_q and current_q not in options:
+                options.append(current_q)
+            if q_key not in st.session_state:
+                st.session_state[q_key] = current_q
+            st.selectbox(
+                "Incremento de duplicação de dose (q)",
+                options,
+                key=q_key,
+                format_func=lambda v: v or "Selecione…",
+                on_change=_autosave_caderno,
+                args=(visit_id, "incremento_duplicacao"),
+            )
+        st.markdown("**Resultado da medição**")
+        res1, res2 = st.columns(2)
+        with res1:
+            _caderno_text(visit_id, caderno, "resultado_lavg_db", "Lavg / NEN (dB(A))")
+        with res2:
+            _caderno_text(visit_id, caderno, "resultado_dose_pct", "Dose (%)")
+        st.text_area(
+            "Fontes de ruído",
+            value=str(caderno.get("fontes_ruido") or ""),
+            key=_caderno_key(visit_id, "fontes_ruido"),
+            on_change=_autosave_caderno,
+            args=(visit_id, "fontes_ruido"),
+            height=90,
+            placeholder="Máquinas e atividades que geram ruído no posto avaliado...",
+        )
+
+
+def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
+    # O caderno segue o equipamento escolhido: ruído → caderno de ruído.
+    tipo = caderno_tipo(load_visits().get(visit_id, visit))
+    is_ruido = tipo == CADERNO_TIPO_RUIDO
+    render_section_title(
+        CADERNO_TITULOS[tipo],
+        "Etapa principal da avaliação. Preencha os blocos abaixo, salve e finalize ou continue a visita.",
+        "🔊" if is_ruido else "📓",
+    )
+    if is_ruido:
+        st.caption(
+            f"Caderno de ruído porque a visita tem equipamento de ruído: "
+            f"{_equipment_summary(load_visits().get(visit_id, visit))}."
+        )
+
+    clients = load_clients()
+    client = clients.get(str(draft.get("client_id") or visit.get("client_id") or ""), {})
+    caderno = draft.setdefault("caderno_avaliacao", get_caderno_avaliacao(visit))
+
+    # Prefill a partir de dados existentes (sem sobrescrever)
+    if not caderno.get("empresa_avaliada"):
+        caderno["empresa_avaliada"] = client.get("name") or draft.get("client_name") or visit.get("client_name", "")
+    if not caderno.get("funcionario"):
+        caderno["funcionario"] = draft.get("worker_name") or _visit_worker_name(visit)
+    if not caderno.get("avaliador"):
+        caderno["avaliador"] = str(draft.get("technician") or visit.get("technician") or "")
+
+    # Bloco A — Identificação da empresa
+    with st.container(border=True):
+        st.markdown("#### 1. Empresa")
+        a1, a2, a3 = st.columns([2, 1, 1])
+        with a1:
+            st.text_input("Empresa Avaliada", value=str(caderno.get("empresa_avaliada") or ""),
+                          key=_caderno_key(visit_id, "empresa_avaliada"), on_change=_autosave_caderno, args=(visit_id, "empresa_avaliada"),
+                          help="Reutiliza a empresa selecionada na visita.")
+        with a2:
+            st.text_input("Unidade", value=str(caderno.get("unidade") or ""),
+                          key=_caderno_key(visit_id, "unidade"), on_change=_autosave_caderno, args=(visit_id, "unidade"))
+        with a3:
+            st.text_input("Estado", value=str(caderno.get("estado") or ""),
+                          key=_caderno_key(visit_id, "estado"), on_change=_autosave_caderno, args=(visit_id, "estado"))
+
+    # Bloco B — Amostragem (química) ou Dosimetria (ruído)
+    if is_ruido:
+        _render_caderno_ruido_block(visit_id, visit, draft, caderno)
+    else:
+        _render_caderno_quimico_block(visit_id, draft, caderno)
+
     # Bloco C — Identificação do trabalhador
     with st.container(border=True):
         st.markdown("#### 3. Funcionário")
@@ -1881,6 +2006,8 @@ def _render_caderno_step(visit_id: str, visit: dict, draft: dict):
         st.markdown("#### 5. EPI e EPC")
         e1, e2 = st.columns(2)
         with e1:
+            if is_ruido:
+                _caderno_text(visit_id, caderno, "protetor_auricular", "Protetor auricular (tipo / CA / NRRsf)")
             st.text_area("EPI", value=str(caderno.get("epi") or ""),
                          key=_caderno_key(visit_id, "epi"), on_change=_autosave_caderno, args=(visit_id, "epi"),
                          height=120, placeholder="Descreva os EPIs utilizados...")

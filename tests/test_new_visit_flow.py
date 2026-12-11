@@ -281,3 +281,50 @@ def test_nova_visita_renderiza_somente_campos_enxutos(isolated_storage):
     rendered_labels = {widget.label for widget in app.text_area}
     rendered_labels.update(widget.label for widget in app.selectbox)
     assert not (old_labels & rendered_labels)
+
+
+def test_equipamento_de_ruido_abre_caderno_de_ruido_e_finaliza_sem_agente_quimico(
+    isolated_storage, monkeypatch
+):
+    visit_id = _ready_visit(agente_quimico="")
+    ok, _ = storage.save_visit_equipment(visit_id, ["CHR-2386"])
+    assert ok
+    visit = storage.load_visits()[visit_id]
+    caderno = storage.get_caderno_avaliacao(visit)
+    assert storage.caderno_tipo(visit) == storage.CADERNO_TIPO_RUIDO
+    # No caderno de ruído o agente químico não é exigido.
+    assert visits_view._finalization_problems(visit, caderno) == []
+
+    monkeypatch.setattr(visits_view, "photo_input", lambda *args, **kwargs: None)
+    monkeypatch.setattr(visits_view, "signature_pad", lambda *args, **kwargs: None)
+    app = _open_caderno(_authenticated_app(), visit_id)
+
+    page_text = " ".join(str(m.value) for m in app.markdown)
+    assert "Caderno de Avaliação de Ruído" in page_text
+    keys = {widget.key for widget in app.text_input}
+    assert f"caderno_{visit_id}_calibrador" in keys
+    assert f"caderno_{visit_id}_resultado_lavg_db" in keys
+    assert f"caderno_{visit_id}_agente_quimico" not in keys
+
+    app.text_input(key=f"caderno_{visit_id}_resultado_lavg_db").set_value("88,3").run()
+    assert not app.exception, [error.value for error in app.exception]
+    assert storage.get_caderno_avaliacao(storage.load_visits()[visit_id])["resultado_lavg_db"] == "88,3"
+
+    app.button(key=f"finalize_caderno_{visit_id}").click().run()
+    assert not app.exception, [error.value for error in app.exception]
+    assert not app.error
+    app.button(key=f"confirm_finalize_{visit_id}").click().run()
+    assert not app.exception, [error.value for error in app.exception]
+    assert storage.load_visits()[visit_id]["status"] == "Finalizada"
+
+
+def test_sem_equipamento_de_ruido_continua_caderno_quimico(isolated_storage, monkeypatch):
+    visit_id = _ready_visit()
+    monkeypatch.setattr(visits_view, "photo_input", lambda *args, **kwargs: None)
+    monkeypatch.setattr(visits_view, "signature_pad", lambda *args, **kwargs: None)
+    app = _open_caderno(_authenticated_app(), visit_id)
+    page_text = " ".join(str(m.value) for m in app.markdown)
+    assert "Caderno de Avaliação de Agentes Químicos" in page_text
+    keys = {widget.key for widget in app.text_input}
+    assert f"caderno_{visit_id}_agente_quimico" in keys
+    assert f"caderno_{visit_id}_calibrador" not in keys

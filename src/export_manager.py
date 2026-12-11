@@ -16,7 +16,10 @@ from src.checklist_sst import (
     get_sst_observations,
 )
 from src.storage_manager import (
+    CADERNO_TIPO_RUIDO,
+    CADERNO_TITULOS,
     DATA_DIR,
+    caderno_tipo,
     get_visit_equipment,
     get_visit_measurements,
     load_clients,
@@ -217,8 +220,10 @@ def generate_pdf_report(visit_id: str) -> str:
         has_caderno_data = any(str(v or "").strip() for v in caderno.values())
     else:
         has_caderno_data = False
+    tipo_caderno = caderno_tipo(visit)
+    is_ruido = tipo_caderno == CADERNO_TIPO_RUIDO
     if has_caderno_data:
-        story.append(Paragraph("Caderno de Avaliação de Agentes Químicos", section_style))
+        story.append(Paragraph(CADERNO_TITULOS[tipo_caderno], section_style))
 
         def _cval(key, fallback="—"):
             val = str(caderno.get(key) or "").strip()
@@ -244,15 +249,36 @@ def generate_pdf_report(visit_id: str) -> str:
         story.append(t_a)
         story.append(Spacer(1, 8))
 
-        bloco_b = [
-            [Paragraph("<b>Agente Químico</b>", bold_style), Paragraph(_cval("agente_quimico"), normal_style)],
-            [Paragraph("<b>Data de Amostragem</b>", bold_style), Paragraph(_cval("data_amostragem"), normal_style)],
-            [Paragraph("<b>Identificação da Amostra</b>", bold_style), Paragraph(_cval("identificacao_amostra"), normal_style)],
-            [Paragraph("<b>Hora Inicial</b>", bold_style), Paragraph(_cval("hora_inicial"), normal_style)],
-            [Paragraph("<b>Hora Final</b>", bold_style), Paragraph(_cval("hora_final"), normal_style)],
-            [Paragraph("<b>Vazão (L/Min)</b>", bold_style), Paragraph(_cval("vazao_l_min"), normal_style)],
-            [Paragraph("<b>Temperatura (amostragem)</b>", bold_style), Paragraph(_cval("temperatura_amostragem"), normal_style)],
-        ]
+        if is_ruido:
+            dosimetros = ", ".join(
+                f"{item.get('marca') or ''} {item.get('identificacao') or item.get('codigo') or ''}".strip()
+                for item in get_visit_equipment(visit)
+            ) or "—"
+            bloco_b = [
+                [Paragraph("<b>Dosímetro(s)</b>", bold_style), Paragraph(dosimetros, normal_style)],
+                [Paragraph("<b>Data da Medição</b>", bold_style), Paragraph(_cval("data_amostragem"), normal_style)],
+                [Paragraph("<b>Hora Inicial</b>", bold_style), Paragraph(_cval("hora_inicial"), normal_style)],
+                [Paragraph("<b>Hora Final</b>", bold_style), Paragraph(_cval("hora_final"), normal_style)],
+                [Paragraph("<b>Calibrador</b>", bold_style), Paragraph(_cval("calibrador"), normal_style)],
+                [Paragraph("<b>Calibração inicial (dB)</b>", bold_style), Paragraph(_cval("calibracao_inicial_db"), normal_style)],
+                [Paragraph("<b>Calibração final (dB)</b>", bold_style), Paragraph(_cval("calibracao_final_db"), normal_style)],
+                [Paragraph("<b>Critério de referência (dB(A))</b>", bold_style), Paragraph(_cval("criterio_referencia_db"), normal_style)],
+                [Paragraph("<b>Nível limiar de integração (dB(A))</b>", bold_style), Paragraph(_cval("nivel_limiar_db"), normal_style)],
+                [Paragraph("<b>Incremento de duplicação (q)</b>", bold_style), Paragraph(_cval("incremento_duplicacao"), normal_style)],
+                [Paragraph("<b>Lavg / NEN (dB(A))</b>", bold_style), Paragraph(_cval("resultado_lavg_db"), normal_style)],
+                [Paragraph("<b>Dose (%)</b>", bold_style), Paragraph(_cval("resultado_dose_pct"), normal_style)],
+                [Paragraph("<b>Fontes de ruído</b>", bold_style), Paragraph(_cval("fontes_ruido").replace("\n", "<br/>"), normal_style)],
+            ]
+        else:
+            bloco_b = [
+                [Paragraph("<b>Agente Químico</b>", bold_style), Paragraph(_cval("agente_quimico"), normal_style)],
+                [Paragraph("<b>Data de Amostragem</b>", bold_style), Paragraph(_cval("data_amostragem"), normal_style)],
+                [Paragraph("<b>Identificação da Amostra</b>", bold_style), Paragraph(_cval("identificacao_amostra"), normal_style)],
+                [Paragraph("<b>Hora Inicial</b>", bold_style), Paragraph(_cval("hora_inicial"), normal_style)],
+                [Paragraph("<b>Hora Final</b>", bold_style), Paragraph(_cval("hora_final"), normal_style)],
+                [Paragraph("<b>Vazão (L/Min)</b>", bold_style), Paragraph(_cval("vazao_l_min"), normal_style)],
+                [Paragraph("<b>Temperatura (amostragem)</b>", bold_style), Paragraph(_cval("temperatura_amostragem"), normal_style)],
+            ]
         t_b = Table(bloco_b, colWidths=[200, 340])
         t_b.setStyle(TableStyle([
             ("BACKGROUND", (0,0), (-1,-1), colors.white),
@@ -286,6 +312,10 @@ def generate_pdf_report(visit_id: str) -> str:
         story.append(Paragraph("<b>Atividades desenvolvidas</b>", bold_style))
         story.append(Paragraph(str(caderno.get("atividades_desenvolvidas") or "—").replace("\n", "<br/>"), normal_style))
         story.append(Spacer(1, 6))
+        if is_ruido:
+            story.append(Paragraph("<b>Protetor auricular (tipo / CA / NRRsf)</b>", bold_style))
+            story.append(Paragraph(_cval("protetor_auricular"), normal_style))
+            story.append(Spacer(1, 6))
         story.append(Paragraph("<b>EPI</b>", bold_style))
         story.append(Paragraph(str(caderno.get("epi") or "—").replace("\n", "<br/>"), normal_style))
         story.append(Spacer(1, 6))
@@ -756,6 +786,7 @@ def export_visits_to_excel() -> str:
             "Horário Consulta Temperatura": weather.get("captured_at", ""),
             "Formulário (estruturado)": forms_structured,
             **sst_columns,
+            "Caderno - Tipo": CADERNO_TITULOS[caderno_tipo(v)],
             "Caderno - Empresa Avaliada": caderno.get("empresa_avaliada", ""),
             "Caderno - Unidade": caderno.get("unidade", ""),
             "Caderno - Estado": caderno.get("estado", ""),
@@ -778,6 +809,16 @@ def export_visits_to_excel() -> str:
             "Caderno - Nome Responsável": caderno.get("nome_responsavel", ""),
             "Caderno - Avaliador": caderno.get("avaliador", ""),
             "Caderno - Nome do Avaliador": caderno.get("nome_avaliador", ""),
+            "Ruído - Calibrador": caderno.get("calibrador", ""),
+            "Ruído - Calibração inicial (dB)": caderno.get("calibracao_inicial_db", ""),
+            "Ruído - Calibração final (dB)": caderno.get("calibracao_final_db", ""),
+            "Ruído - Critério de referência (dB(A))": caderno.get("criterio_referencia_db", ""),
+            "Ruído - Nível limiar (dB(A))": caderno.get("nivel_limiar_db", ""),
+            "Ruído - Incremento de duplicação (q)": caderno.get("incremento_duplicacao", ""),
+            "Ruído - Lavg/NEN (dB(A))": caderno.get("resultado_lavg_db", ""),
+            "Ruído - Dose (%)": caderno.get("resultado_dose_pct", ""),
+            "Ruído - Fontes de ruído": caderno.get("fontes_ruido", ""),
+            "Ruído - Protetor auricular": caderno.get("protetor_auricular", ""),
             "Última Atualização": v.get("updated_at"),
         })
         

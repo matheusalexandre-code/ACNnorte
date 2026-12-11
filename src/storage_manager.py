@@ -680,7 +680,57 @@ def _default_caderno_avaliacao() -> dict:
         "nome_responsavel": "",
         "avaliador": "",
         "nome_avaliador": "",
+        # Caderno de Ruído (dosimetria) — usado quando a visita tem
+        # equipamento de ruído selecionado. Os campos comuns acima
+        # (empresa, data, horários, funcionário, EPI...) são compartilhados.
+        "calibrador": "",
+        "calibracao_inicial_db": "",
+        "calibracao_final_db": "",
+        "criterio_referencia_db": "",
+        "nivel_limiar_db": "",
+        "incremento_duplicacao": "",
+        "resultado_lavg_db": "",
+        "resultado_dose_pct": "",
+        "fontes_ruido": "",
+        "protetor_auricular": "",
     }
+
+
+CADERNO_TIPO_QUIMICO = "quimico"
+CADERNO_TIPO_RUIDO = "ruido"
+CADERNO_TITULOS = {
+    CADERNO_TIPO_QUIMICO: "Caderno de Avaliação de Agentes Químicos",
+    CADERNO_TIPO_RUIDO: "Caderno de Avaliação de Ruído (Dosimetria)",
+}
+
+
+def _is_noise_category(category) -> bool:
+    text = str(category or "").strip().lower()
+    return "ruído" in text or "ruido" in text
+
+
+def caderno_tipo(visit: dict) -> str:
+    """Define qual caderno a visita usa a partir dos equipamentos escolhidos.
+
+    Equipamento de ruído selecionado (do catálogo ou digitado) → caderno de
+    ruído. Sem equipamento de ruído → caderno de agentes químicos.
+    """
+    selected = get_visit_equipment(visit)
+    if not selected:
+        return CADERNO_TIPO_QUIMICO
+    equipment = visit.get("equipment") if isinstance(visit, dict) else None
+    visit_category = equipment.get("category") if isinstance(equipment, dict) else ""
+    by_code = equipment_by_code()
+    for item in selected:
+        category = (
+            item.get("categoria")
+            or (by_code.get(str(item.get("codigo") or "")) or {}).get("categoria")
+            or visit_category
+            or DEFAULT_CATEGORY
+        )
+        if _is_noise_category(category):
+            return CADERNO_TIPO_RUIDO
+    return CADERNO_TIPO_QUIMICO
 
 
 def get_caderno_avaliacao(visit: dict) -> dict:
