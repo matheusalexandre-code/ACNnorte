@@ -2443,7 +2443,7 @@ def _render_fill_tab(visits: dict):
 # Entrada da página
 # ---------------------------------------------------------------------------
 def render_visits_view():
-    render_acnnorte_logo(size="medium", subtitle="Visitas e Caderno de Avaliação de Agentes Químicos")
+    render_acnnorte_logo(size="medium", subtitle="Visitas e Caderno de Avaliação")
 
     clients = load_clients()
     visits = load_visits()

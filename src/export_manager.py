@@ -214,7 +214,7 @@ def generate_pdf_report(visit_id: str) -> str:
         story.append(Paragraph("Fotografia do funcionário: não registrada.", normal_style))
     story.append(Spacer(1, 15))
 
-    # Caderno de Avaliação de Agentes Químicos (quando houver dados)
+    # Caderno de Avaliação (químico ou ruído, conforme o equipamento)
     caderno = visit.get("caderno_avaliacao") if isinstance(visit.get("caderno_avaliacao"), dict) else {}
     if caderno:
         has_caderno_data = any(str(v or "").strip() for v in caderno.values())
